@@ -1,0 +1,169 @@
+"""Риск-менеджмент: сайзинг позиций, стопы/тейки, трейлинг, дневной лимит убытков.
+
+Исправления прошлой версии:
+  * в старом коде `calculate_position_size` была определена дважды (глобальная функция и метод
+    RiskManager) с разной сигнатурой — вызов из main падал с TypeError; здесь одна реализация;
+  * стоп-лосс считается от фактической цены входа через ATR (а не «pips», которых в крипте нет);
+  * учёт дневного лимита убытков и максимального числа позиций;
+  * PnL включает комиссии; закрытие позиции возможно только при наличии открытой.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Optional
+
+from .config import CONFIG
+from .logger import logger
+
+
+@dataclass
+class Position:
+    symbol: str
+    side: str                    # LONG (spot: купили базовый актив)
+    entry_price: float
+    qty_base: float              # количество базовой монеты
+    qty_usdt: float              # вложенная сумма
+    stop_loss: float
+    take_profit: float
+    highest_price: float = field(default=0.0)
+    opened_at: str = ""
+    fee_paid: float = 0.0
+
+    def unrealized_pnl(self, price: float) -> float:
+        return (price - self.entry_price) * self.qty_base - self.fee_paid
+
+
+class RiskManager:
+    def __init__(self, starting_balance: Optional[float] = None):
+        self.balance: float = float(starting_balance if starting_balance is not None
+                                    else CONFIG.paper_balance)
+        self.start_of_day: date = date.today()
+        self.daily_pnl: float = 0.0
+        self.positions: dict[str, Position] = {}
+        self.closed_trades: list[dict] = []
+
+    # ------------------------------------------------------------- limits
+    def _roll_day(self) -> None:
+        today = date.today()
+        if today != self.start_of_day:
+            logger.info("Новый торговый день %s (вчерашний PnL: %.2f)", today, self.daily_pnl)
+            self.start_of_day = today
+            self.daily_pnl = 0.0
+
+    def can_open(self) -> tuple[bool, str]:
+        self._roll_day()
+        if len(self.positions) >= CONFIG.max_open_positions:
+            return False, f"достигнут максимум открытых позиций ({CONFIG.max_open_positions})"
+        max_loss = self.balance * CONFIG.max_daily_loss
+        if self.daily_pnl <= -max_loss:
+            return False, f"дневной лимит убытков исчерпан ({self.daily_pnl:.2f})"
+        return True, ""
+
+    # ------------------------------------------------------------ sizing
+    def position_params(self, symbol: str, price: float, atr_value: float,
+                        confidence: float) -> Optional[dict]:
+        """Возвращает расчёт позиции или None, если риск-правила запрещают сделку."""
+        ok, reason = self.can_open()
+        if not ok:
+            logger.info("Сделка %s запрещена риск-менеджером: %s", symbol, reason)
+            return None
+        if price <= 0 or atr_value <= 0:
+            logger.warning("Некорректные цена/ATR для %s: %s / %s", symbol, price, atr_value)
+            return None
+        if symbol in self.positions:
+            logger.info("Позиция по %s уже открыта — пропуск", symbol)
+            return None
+
+        stop_distance = CONFIG.atr_stop_mult * atr_value
+        stop_pct = stop_distance / price
+        # уверенность линейно масштабирует риск: conf=threshold -> 50% риска, conf=1 -> 100%
+        conf_scale = min(1.0, max(0.0, (confidence - CONFIG.signal_threshold)
+                                  / (1.0 - CONFIG.signal_threshold))) * 0.5 + 0.5
+        risk_amount = self.balance * CONFIG.risk_per_trade * conf_scale
+        qty_usdt = risk_amount / stop_pct
+        qty_usdt = min(qty_usdt, self.balance * 0.5)  # не более половины капитала на сделку
+        if qty_usdt < 10:  # минимальный размер Binance spot ~10 USDT
+            logger.info("Слишком малая позиция по %s (%.2f USDT) — пропуск", symbol, qty_usdt)
+            return None
+
+        return {
+            "symbol": symbol,
+            "qty_usdt": round(qty_usdt, 2),
+            "stop_loss": round(price - stop_distance, 8),
+            "take_profit": round(price + CONFIG.take_profit_rr * stop_distance, 8),
+            "risk_amount": round(risk_amount, 2),
+            "stop_pct": round(stop_pct, 6),
+        }
+
+    # ------------------------------------------------------- bookkeeping
+    def open_position(self, symbol: str, params: dict, exec_price: float,
+                      qty_base: float, fee: float, opened_at: str) -> Position:
+        pos = Position(
+            symbol=symbol, side="LONG",
+            entry_price=exec_price, qty_base=qty_base, qty_usdt=params["qty_usdt"],
+            stop_loss=params["stop_loss"], take_profit=params["take_profit"],
+            highest_price=exec_price, opened_at=opened_at, fee_paid=fee,
+        )
+        self.positions[symbol] = pos
+        logger.info("Открыта позиция %s: entry=%.2f qty=%.6f SL=%.2f TP=%.2f",
+                    symbol, exec_price, qty_base, pos.stop_loss, pos.take_profit)
+        return pos
+
+    def update_and_check_exit(self, symbol: str, price: float,
+                              atr_value: Optional[float] = None) -> Optional[str]:
+        """Обновляет трейлинг-стоп; возвращает причину выхода или None."""
+        pos = self.positions.get(symbol)
+        if pos is None:
+            return None
+        pos.highest_price = max(pos.highest_price, price)
+        if CONFIG.trailing_stop and atr_value:
+            new_sl = pos.highest_price - CONFIG.trailing_atr_mult * atr_value
+            if new_sl > pos.stop_loss:
+                pos.stop_loss = round(new_sl, 8)
+        if price <= pos.stop_loss:
+            return "stop_loss"
+        if price >= pos.take_profit:
+            return "take_profit"
+        return None
+
+    def close_position(self, symbol: str, exec_price: float, fee: float,
+                       reason: str, closed_at: str) -> dict:
+        pos = self.positions.pop(symbol, None)
+        if pos is None:
+            raise KeyError(f"Нет открытой позиции по {symbol}")
+        gross = (exec_price - pos.entry_price) * pos.qty_base
+        total_fee = fee + pos.fee_paid
+        pnl = gross - total_fee
+        self.balance += pos.qty_usdt + gross - fee  # возврат вложенного + результат за минусом комиссии выхода
+        self._roll_day()
+        self.daily_pnl += pnl
+        trade = {
+            "symbol": symbol, "entry": pos.entry_price, "exit": exec_price,
+            "qty_base": pos.qty_base, "gross": gross, "fees": total_fee, "pnl": pnl,
+            "reason": reason, "opened_at": pos.opened_at, "closed_at": closed_at,
+        }
+        self.closed_trades.append(trade)
+        logger.info("Закрыта %s (%s): PnL=%.2f, баланс=%.2f", symbol, reason, pnl, self.balance)
+        return trade
+
+    # -------------------------------------------------------- statistics
+    def stats(self) -> dict:
+        trades = self.closed_trades
+        if not trades:
+            return {"trades": 0, "win_rate": None, "total_pnl": 0.0,
+                    "profit_factor": None, "balance": self.balance}
+        wins = [t for t in trades if t["pnl"] > 0]
+        losses = [t for t in trades if t["pnl"] <= 0]
+        gross_win = sum(t["pnl"] for t in wins)
+        gross_loss = abs(sum(t["pnl"] for t in losses))
+        return {
+            "trades": len(trades),
+            "win_rate": round(len(wins) / len(trades), 4),
+            "total_pnl": round(sum(t["pnl"] for t in trades), 2),
+            "profit_factor": round(gross_win / gross_loss, 3) if gross_loss else None,
+            "avg_win": round(gross_win / len(wins), 2) if wins else 0.0,
+            "avg_loss": round(-gross_loss / len(losses), 2) if losses else 0.0,
+            "daily_pnl": round(self.daily_pnl, 2),
+            "balance": round(self.balance, 2),
+        }
