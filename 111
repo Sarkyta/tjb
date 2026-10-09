@@ -1,0 +1,4091 @@
+import numpy as np
+import pandas as pd
+import yfinance as yf
+import talib
+import matplotlib.pyplot as plt
+from sklearn.preprocessing import RobustScaler
+from sklearn.metrics import accuracy_score, f1_score, classification_report, confusion_matrix, ConfusionMatrixDisplay, precision_recall_curve, auc, roc_curve, roc_auc_score
+from sklearn.model_selection import TimeSeriesSplit
+from sklearn.ensemble import IsolationForest, RandomForestClassifier
+from sklearn.cluster import DBSCAN
+from tensorflow.keras.models import Sequential, load_model, Model
+from tensorflow.keras.layers import LSTM, Dense, Dropout, Bidirectional, BatchNormalization, GRU, Attention, Flatten, Conv1D, MaxPooling1D, GlobalAveragePooling1D, Input, Concatenate, Add, Layer, LayerNormalization
+from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint, ReduceLROnPlateau, TensorBoard
+from tensorflow.keras.regularizers import l1_l2
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.utils import plot_model
+from tensorflow.keras.experimental import CosineDecayRestarts
+import tensorflow_addons as tfa
+import asyncio
+import aiohttp
+import websockets
+import logging
+from datetime import datetime, timedelta
+import nest_asyncio
+import os
+import joblib
+import time
+import random
+import shap
+import seaborn as sns
+from bayes_opt import BayesianOptimization
+from xgboost import XGBClassifier
+import tensorflow as tf
+import json
+import requests
+from urllib.parse import urlencode
+import hmac
+import hashlib
+import base64
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+from typing import Dict, List, Tuple, Union, Optional, Any
+import traceback
+import signal
+import sys
+from queue import Queue
+import threading
+
+gpus = tf.config.experimental.list_physical_devices('GPU')
+if gpus:
+    try:
+        for gpu in gpus:
+            tf.config.experimental.set_memory_growth(gpu, True)
+    except RuntimeError as e:
+        print(e)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler("trading_bot.log"),
+        logging.StreamHandler()
+    ]
+)
+logger = logging.getLogger(__name__)
+
+
+CONFIG = {
+
+    'symbols': ['BTC-USD', 'ETH-USD', 'SOL-USD'],  
+    'primary_symbol': 'BTC-USD',
+    'interval': '1h',
+    'look_back': 168, 
+    'test_size': 0.15,
+    'epochs': 100,
+    'batch_size': 64,
+    'update_interval': 3600,  
+    'history_days': 1095, 
+    'threshold': 0.025, 
+    'seq_length': 36,  
+    
+
+    'model_dir': 'models',  
+    'data_dir': 'data',  
+    'backup_dir': 'backups', 
+    'log_dir': 'logs', 
+    
+    'ensemble_size': 5,  
+    'use_ensemble': True,  
+    'use_hybrid': True,  
+    'feature_selection': True,  
+    'use_tcn': True, 
+    'use_transformer': True, 
+    'use_quantization': False,
+    
+  
+    'risk_per_trade': 0.02, 
+    'trailing_stop': True, 
+    'trailing_stop_pct': 0.02, 
+    
+    # Настройки API для бирж
+    'use_live_trading': False,  # Включение реального трейдинга
+    'use_paper_trading': True,  # Включение тестового трейдинга
+    'exchange': 'binance',  # Выбранная биржа: binance, bybit, kraken
+    'api_keys': {
+        'binance': {
+            'api_key': '',  # Заполняется через secrets
+            'api_secret': ''  # Заполняется через secrets
+        },
+        'bybit': {
+            'api_key': '',
+            'api_secret': ''
+        },
+        'kraken': {
+            'api_key': '',
+            'api_secret': ''
+        }
+    },
+    
+    # Настройки внешних API для данных
+    'use_external_data': True,  # Использовать внешние данные
+    'alpha_vantage_api_key': '',  # Для макроэкономических данных
+    'newsapi_key': '',  # Для новостных данных
+    'twitter_api': {
+        'api_key': '', 
+        'api_secret': '',
+        'access_token': '',
+        'access_secret': ''
+    },
+    
+    # Настройки WebSocket
+    'use_websocket': True, 
+    'websocket_endpoints': {
+        'binance': 'wss://stream.binance.com:9443/ws',
+        'bybit': 'wss://stream.bybit.com/realtime',
+        'kraken': 'wss://ws.kraken.com'
+    },
+    
+    'use_distributed': False, 
+    'max_workers': max(1, os.cpu_count() - 1),  
+    
+    
+    'anomaly_detection': True,  
+    'anomaly_methods': ['isolation_forest', 'dbscan'], 
+    'contamination': 0.01, 
+    
+   
+    'use_cache': True, 
+    'cache_ttl': 3600,  
+    'debug_mode': False,  
+    'recovery_mode': False, 
+    'checkpoint_interval': 3600 
+}
+
+
+for directory in [CONFIG['model_dir'], CONFIG['data_dir']]:
+    if not os.path.exists(directory):
+        os.makedirs(directory)
+
+
+def set_global_seed(seed=42):
+    """Устанавливает seed для всех используемых библиотек для воспроизводимости"""
+    np.random.seed(seed)
+    random.seed(seed)
+    tf.random.set_seed(seed)
+    os.environ['PYTHONHASHSEED'] = str(seed)
+
+# Устанавливаем seed для воспроизводимости
+set_global_seed()
+
+class ExchangeAPI:
+    """Класс для взаимодействия с API бирж"""
+    
+    def __init__(self, exchange_name='binance'):
+        self.exchange_name = exchange_name.lower()
+        self.api_key = CONFIG['api_keys'][self.exchange_name]['api_key']
+        self.api_secret = CONFIG['api_keys'][self.exchange_name]['api_secret']
+        self.base_url = self._get_base_url()
+        self.session = aiohttp.ClientSession()
+        
+    def _get_base_url(self):
+        """Возвращает базовый URL API для выбранной биржи"""
+        urls = {
+            'binance': 'https://api.binance.com',
+            'bybit': 'https://api.bybit.com',
+            'kraken': 'https://api.kraken.com'
+        }
+        return urls.get(self.exchange_name, urls['binance'])
+    
+    async def close(self):
+        """Закрытие сессии"""
+        if self.session and not self.session.closed:
+            await self.session.close()
+    
+    async def _generate_signature(self, params, method='GET'):
+        """Генерация подписи для запросов API"""
+        if self.exchange_name == 'binance':
+            query_string = urlencode(params)
+            signature = hmac.new(
+                self.api_secret.encode('utf-8'),
+                query_string.encode('utf-8'),
+                hashlib.sha256
+            ).hexdigest()
+            return signature
+        elif self.exchange_name == 'bybit':
+            timestamp = int(time.time() * 1000)
+            params['api_key'] = self.api_key
+            params['timestamp'] = timestamp
+            param_str = urlencode(sorted(params.items()))
+            signature = hmac.new(
+                self.api_secret.encode('utf-8'),
+                param_str.encode('utf-8'),
+                hashlib.sha256
+            ).hexdigest()
+            return signature
+        elif self.exchange_name == 'kraken':
+            # Для Kraken нужен другой механизм подписи
+            timestamp = int(time.time() * 1000)
+            message = f"{timestamp}{method}/api/v3/..."  # Зависит от эндпоинта
+            signature = hmac.new(
+                base64.b64decode(self.api_secret),
+                message.encode('utf-8'),
+                hashlib.sha256
+            )
+            signature_digest = base64.b64encode(signature.digest()).decode('utf-8')
+            return signature_digest
+        return ""
+    
+    async def get_klines(self, symbol, interval, limit=1000):
+        """Получение исторических свечей"""
+        if self.exchange_name == 'binance':
+            endpoint = f"{self.base_url}/api/v3/klines"
+            params = {
+                'symbol': symbol.replace('-', ''),  # BTC-USD -> BTCUSD
+                'interval': interval,
+                'limit': limit
+            }
+            
+            try:
+                async with self.session.get(endpoint, params=params) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        # Преобразование в DataFrame
+                        df = pd.DataFrame(data, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume', 
+                                                         'close_time', 'quote_volume', 'trades', 'taker_buy_base', 
+                                                         'taker_buy_quote', 'ignore'])
+                        df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+                        df.set_index('timestamp', inplace=True)
+                        df = df.astype(float)
+                        # Приведение к стандартному формату
+                        ohlcv_df = df[['open', 'high', 'low', 'close', 'volume']].copy()
+                        ohlcv_df.columns = ['Open', 'High', 'Low', 'Close', 'Volume']
+                        return ohlcv_df
+                    else:
+                        error = await response.text()
+                        logger.error(f"Ошибка при получении свечей: {error}")
+                        return None
+            except Exception as e:
+                logger.error(f"Исключение при запросе свечей: {e}")
+                return None
+        else:
+            # Реализации для других бирж
+            logger.warning(f"Получение свечей для {self.exchange_name} пока не реализовано, используем YFinance")
+            return None
+    
+    async def get_account_info(self):
+        """Получение информации об аккаунте"""
+        if self.exchange_name == 'binance':
+            endpoint = f"{self.base_url}/api/v3/account"
+            timestamp = int(time.time() * 1000)
+            params = {'timestamp': timestamp}
+            signature = await self._generate_signature(params)
+            params['signature'] = signature
+            
+            headers = {'X-MBX-APIKEY': self.api_key}
+            
+            try:
+                async with self.session.get(endpoint, params=params, headers=headers) as response:
+                    if response.status == 200:
+                        return await response.json()
+                    else:
+                        error = await response.text()
+                        logger.error(f"Ошибка при получении информации об аккаунте: {error}")
+                        return None
+            except Exception as e:
+                logger.error(f"Исключение при запросе информации об аккаунте: {e}")
+                return None
+        else:
+            logger.warning(f"Получение информации об аккаунте для {self.exchange_name} пока не реализовано")
+            return None
+    
+    async def create_order(self, symbol, side, order_type, quantity, price=None):
+        """Создание ордера с более реалистичной симуляцией"""
+        if not CONFIG['use_live_trading']:
+            # Более реалистичная симуляция ордеров
+            # Добавляем проскальзывание и вероятность частичного заполнения
+            slippage_pct = 0.002  # 0.2% проскальзывание
+            fill_rate = random.uniform(0.95, 1.0)  # Заполнение от 95% до 100%
+            
+            if order_type.upper() == 'MARKET':
+                # Для рыночных ордеров учитываем случайное проскальзывание
+                if price is not None:
+                    if side.upper() == 'BUY':
+                        execution_price = price * (1 + slippage_pct * random.uniform(0.5, 1.5))
+                    else:  # SELL
+                        execution_price = price * (1 - slippage_pct * random.uniform(0.5, 1.5))
+                else:
+                    execution_price = None
+                
+                # Иногда ордер заполняется не полностью
+                executed_qty = quantity * fill_rate
+                
+                logger.info(f"Симуляция {order_type} ордера: {symbol} {side} {executed_qty}/{quantity} " +
+                           f"@ {execution_price:.2f if execution_price else 'N/A'} (проскальзывание {slippage_pct*100:.2f}%)")
+                
+                return {
+                    "status": "FILLED", 
+                    "orderId": f"sim_{int(time.time())}", 
+                    "symbol": symbol,
+                    "executedQty": executed_qty,
+                    "price": execution_price,
+                    "origQty": quantity,
+                    "side": side,
+                    "type": order_type
+                }
+            elif order_type.upper() == 'LIMIT':
+                # Для лимитных ордеров симулируем вероятность исполнения
+                execution_probability = random.random()
+                
+                if execution_probability > 0.3:  # 70% вероятность исполнения лимитного ордера
+                    executed_qty = quantity * fill_rate
+                    logger.info(f"Симуляция {order_type} ордера: {symbol} {side} {executed_qty}/{quantity} @ {price}")
+                    return {
+                        "status": "FILLED", 
+                        "orderId": f"sim_{int(time.time())}", 
+                        "symbol": symbol,
+                        "executedQty": executed_qty,
+                        "price": price,
+                        "origQty": quantity,
+                        "side": side,
+                        "type": order_type
+                    }
+                else:
+                    logger.info(f"Симуляция {order_type} ордера: {symbol} {side} {quantity} @ {price} - НЕ ИСПОЛНЕН")
+                    return {
+                        "status": "NEW",  # Ордер создан, но не исполнен
+                        "orderId": f"sim_{int(time.time())}", 
+                        "symbol": symbol,
+                        "executedQty": 0,
+                        "price": price,
+                        "origQty": quantity,
+                        "side": side,
+                        "type": order_type
+                    }
+            else:
+                logger.info(f"Симуляция ордера: {symbol} {side} {order_type} {quantity} {price}")
+                return {"status": "FILLED", "orderId": f"sim_{int(time.time())}", "symbol": symbol}
+            
+        if self.exchange_name == 'binance':
+            endpoint = f"{self.base_url}/api/v3/order"
+            timestamp = int(time.time() * 1000)
+            
+            params = {
+                'symbol': symbol.replace('-', ''),
+                'side': side.upper(),  # BUY or SELL
+                'type': order_type.upper(),  # LIMIT, MARKET, etc.
+                'quantity': quantity,
+                'timestamp': timestamp
+            }
+            
+            if order_type.upper() == 'LIMIT' and price:
+                params['price'] = price
+                params['timeInForce'] = 'GTC'  # Good Till Cancelled
+                
+            signature = await self._generate_signature(params)
+            params['signature'] = signature
+            
+            headers = {'X-MBX-APIKEY': self.api_key}
+            
+            try:
+                async with self.session.post(endpoint, params=params, headers=headers) as response:
+                    if response.status == 200:
+                        return await response.json()
+                    else:
+                        error = await response.text()
+                        logger.error(f"Ошибка при создании ордера: {error}")
+                        return None
+            except Exception as e:
+                logger.error(f"Исключение при создании ордера: {e}")
+                return None
+        else:
+            logger.warning(f"Создание ордера для {self.exchange_name} пока не реализовано")
+            return None
+
+class WebSocketManager:
+    """Улучшенный менеджер для работы с WebSocket соединениями без потери данных"""
+    
+    def __init__(self, exchange='binance'):
+        self.exchange = exchange
+        self.endpoint = CONFIG['websocket_endpoints'][exchange]
+        self.websocket = None
+        self.running = False
+        self.data_queue = Queue()
+        self.reconnect_delay = 5  # Начальная задержка для повторного подключения в секундах
+        self.max_reconnect_delay = 300  # Максимальная задержка в секундах (5 минут)
+        self.data_lock = threading.Lock()  # Добавляем блокировку для потокобезопасного доступа к очереди
+        self.last_messages = {}  # Хранилище последних сообщений для каждого символа
+        self.message_count = 0  # Счетчик полученных сообщений
+        self.processed_count = 0  # Счетчик обработанных сообщений
+        
+    async def connect(self, symbols, interval='1m'):
+        """Установка соединения WebSocket"""
+        if self.exchange == 'binance':
+            # Формирование списка потоков для подписки
+            streams = [f"{symbol.lower().replace('-', '')}@kline_{interval}" for symbol in symbols]
+            socket_url = f"{self.endpoint}/stream?streams={'/'.join(streams)}"
+            
+            try:
+                self.websocket = await websockets.connect(
+                    socket_url,
+                    ping_interval=30,  # Добавляем ping каждые 30 секунд для поддержания соединения
+                    ping_timeout=10,   # Таймаут для ping
+                    close_timeout=10   # Таймаут для закрытия соединения
+                )
+                self.running = True
+                logger.info(f"WebSocket соединение установлено для {len(symbols)} пар")
+                return True
+            except Exception as e:
+                logger.error(f"Ошибка при установке WebSocket соединения: {e}")
+                return False
+        else:
+            logger.warning(f"WebSocket для {self.exchange} пока не реализован")
+            return False
+            
+    async def disconnect(self):
+        """Закрытие соединения WebSocket"""
+        self.running = False
+        if self.websocket:
+            try:
+                await self.websocket.close()
+                logger.info("WebSocket соединение закрыто")
+            except Exception as e:
+                logger.error(f"Ошибка при закрытии WebSocket соединения: {e}")
+            finally:
+                self.websocket = None
+            
+    async def receive_messages(self):
+        """Получение сообщений от WebSocket с улучшенной обработкой ошибок и без потери данных"""
+        reconnect_delay = self.reconnect_delay
+        
+        while self.running:
+            try:
+                if not self.websocket:
+                    logger.info("WebSocket не установлен, попытка переподключения...")
+                    success = await self.connect(CONFIG['symbols'], CONFIG['interval'])
+                    if not success:
+                        await asyncio.sleep(reconnect_delay)
+                        # Экспоненциальное увеличение задержки
+                        reconnect_delay = min(reconnect_delay * 2, self.max_reconnect_delay)
+                        continue
+                    else:
+                        # Сбрасываем задержку при успешном подключении
+                        reconnect_delay = self.reconnect_delay
+                
+                # Устанавливаем таймаут для операции чтения
+                try:
+                    message = await asyncio.wait_for(self.websocket.recv(), timeout=60)
+                    data = json.loads(message)
+                    
+                    # Увеличиваем счетчик полученных сообщений
+                    self.message_count += 1
+                    
+                    # Добавляем сообщение в очередь для обработки с блокировкой
+                    with self.data_lock:
+                        self.data_queue.put(data)
+                    
+                    # Обрабатываем данные для Binance
+                    if self.exchange == 'binance' and 'data' in data:
+                        kline = data['data']['k']
+                        symbol = data['data']['s']
+                        interval = kline['i']
+                        is_closed = kline['x']  # True если свеча закрыта
+                        
+                        # Сохраняем последнее сообщение для каждого символа
+                        self.last_messages[symbol] = {
+                            'timestamp': datetime.now(),
+                            'data': data
+                        }
+                        
+                        if is_closed:
+                            ohlc = {
+                                'symbol': symbol,
+                                'interval': interval,
+                                'open_time': kline['t'],
+                                'open': float(kline['o']),
+                                'high': float(kline['h']),
+                                'low': float(kline['l']),
+                                'close': float(kline['c']),
+                                'volume': float(kline['v']),
+                                'close_time': kline['T']
+                            }
+                            logger.debug(f"Получена закрытая свеча: {symbol} {interval}")
+                            # Здесь могла бы быть дополнительная обработка закрытых свечей
+                except asyncio.TimeoutError:
+                    logger.warning("Таймаут при получении сообщения WebSocket, проверка соединения...")
+                    # Проверяем соединение, отправляя ping
+                    pong_waiter = await self.websocket.ping()
+                    try:
+                        await asyncio.wait_for(pong_waiter, timeout=10)
+                        logger.debug("Соединение WebSocket активно (получен pong)")
+                    except asyncio.TimeoutError:
+                        logger.warning("Не получен ответ на ping, переподключение...")
+                        self.websocket = None
+                        continue
+            
+            except websockets.exceptions.ConnectionClosed as e:
+                logger.warning(f"WebSocket соединение закрыто ({e}), попытка переподключения...")
+                self.websocket = None
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, self.max_reconnect_delay)
+                
+            except json.JSONDecodeError as e:
+                logger.error(f"Ошибка декодирования JSON: {e}")
+                # Продолжаем работу, не сбрасывая соединение
+                
+            except Exception as e:
+                logger.error(f"Ошибка при получении сообщений WebSocket: {e}")
+                logger.error(traceback.format_exc())
+                self.websocket = None
+                await asyncio.sleep(reconnect_delay)
+                reconnect_delay = min(reconnect_delay * 2, self.max_reconnect_delay)
+    
+    def get_latest_data(self, max_messages=None):
+        """Получить последние данные из очереди без потери данных"""
+        data_list = []
+        
+        with self.data_lock:
+            # Определяем количество сообщений для получения
+            queue_size = self.data_queue.qsize()
+            if queue_size == 0:
+                return data_list
+                
+            # Если max_messages не указан, ограничиваем разумным числом сообщений
+            # чтобы избежать блокировки основного потока на долгое время
+            if max_messages is None:
+                # Обрабатываем до 1000 сообщений за один вызов
+                limit = min(queue_size, 1000)
+            else:
+                limit = min(queue_size, max_messages)
+            
+            # Получаем сообщения без удаления из очереди
+            temp_list = []
+            for _ in range(limit):
+                if self.data_queue.empty():
+                    break
+                temp_list.append(self.data_queue.get())
+            
+            # Копируем сообщения в результат
+            data_list = temp_list.copy()
+            
+            # Отмечаем задачи как выполненные
+            for _ in range(len(temp_list)):
+                self.data_queue.task_done()
+            
+            # Обновляем счетчик обработанных сообщений
+            self.processed_count += len(data_list)
+            
+            # Если очередь все еще слишком большая, выводим предупреждение
+            remaining = self.data_queue.qsize()
+            if remaining > 5000:
+                logger.warning(f"Критически большая очередь сообщений: {remaining} необработанных сообщений")
+            elif remaining > 1000:
+                logger.warning(f"Большая очередь сообщений: {remaining} необработанных сообщений")
+        
+        # Журналируем статистику обработки сообщений каждые 100 сообщений
+        if self.message_count % 100 == 0 and self.message_count > 0:
+            logger.info(f"Статистика WebSocket: получено {self.message_count}, обработано {self.processed_count}, " +
+                       f"в очереди {self.data_queue.qsize()}")
+        
+        return data_list
+        
+    def get_last_message(self, symbol=None):
+        """Получить последнее сообщение для указанного символа или все последние сообщения"""
+        if symbol:
+            return self.last_messages.get(symbol)
+        else:
+            return self.last_messages
+
+class ExternalDataFetcher:
+    """Класс для получения внешних данных"""
+    
+    def __init__(self):
+        self.alpha_vantage_key = CONFIG['alpha_vantage_api_key']
+        self.newsapi_key = CONFIG['newsapi_key']
+        self.session = aiohttp.ClientSession()
+        
+    async def close(self):
+        """Закрытие сессии"""
+        if self.session and not self.session.closed:
+            await self.session.close()
+    
+    async def get_economic_indicators(self, indicator='GDP'):
+        """Получение макроэкономических показателей"""
+        if not self.alpha_vantage_key:
+            logger.warning("API ключ Alpha Vantage не настроен")
+            return None
+            
+        url = f"https://www.alphavantage.co/query"
+        params = {
+            'function': 'ECONOMIC_INDICATOR',
+            'indicator': indicator,
+            'apikey': self.alpha_vantage_key
+        }
+        
+        try:
+            async with self.session.get(url, params=params) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if 'data' in data:
+                        df = pd.DataFrame(data['data'])
+                        df['date'] = pd.to_datetime(df['date'])
+                        df.set_index('date', inplace=True)
+                        return df
+                    else:
+                        logger.warning(f"Неожиданный формат данных: {data}")
+                        return None
+                else:
+                    logger.error(f"Ошибка при получении экономических данных: {response.status}")
+                    return None
+        except Exception as e:
+            logger.error(f"Исключение при запросе экономических данных: {e}")
+            return None
+    
+    async def get_crypto_news(self, keywords='bitcoin,crypto', from_date=None):
+        """Получение новостей по криптовалютам"""
+        if not self.newsapi_key:
+            logger.warning("API ключ NewsAPI не настроен")
+            return None
+            
+        if from_date is None:
+            from_date = (datetime.now() - timedelta(days=7)).strftime('%Y-%m-%d')
+            
+        url = "https://newsapi.org/v2/everything"
+        params = {
+            'q': keywords,
+            'from': from_date,
+            'sortBy': 'publishedAt',
+            'language': 'en',
+            'apiKey': self.newsapi_key
+        }
+        
+        try:
+            async with self.session.get(url, params=params) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if 'articles' in data:
+                        df = pd.DataFrame(data['articles'])
+                        df['publishedAt'] = pd.to_datetime(df['publishedAt'])
+                        return df
+                    else:
+                        logger.warning(f"Неожиданный формат данных: {data}")
+                        return None
+                else:
+                    logger.error(f"Ошибка при получении новостей: {response.status}")
+                    return None
+        except Exception as e:
+            logger.error(f"Исключение при запросе новостей: {e}")
+            return None
+    
+    async def sentiment_analysis(self, text):
+        """Простой анализ тональности текста"""
+        # Заглушка, в реальности можно использовать NLP API
+        # Например, Google Cloud Natural Language API или TextBlob
+        positive_words = ['growth', 'increase', 'bull', 'bullish', 'positive', 'gain', 'gains', 'up', 'uptrend', 'buy']
+        negative_words = ['decline', 'decrease', 'bear', 'bearish', 'negative', 'loss', 'losses', 'down', 'downtrend', 'sell']
+        
+        text_lower = text.lower()
+        positive_count = sum(1 for word in positive_words if word in text_lower)
+        negative_count = sum(1 for word in negative_words if word in text_lower)
+        
+        total = positive_count + negative_count
+        if total == 0:
+            return 0  # Нейтральный
+        
+        sentiment = (positive_count - negative_count) / total
+        return sentiment
+
+async def fetch_data_with_retry(symbol, interval, start, end, max_retries=5, use_api=False):
+    """Загрузка данных с повторными попытками при ошибке"""
+    retries = 0
+    while retries < max_retries:
+        try:
+            logger.info(f"Загрузка данных для {symbol} с {start} по {end} (попытка {retries+1})")
+            
+            # Проверка кэша, если включено кэширование
+            if CONFIG['use_cache']:
+                cache_key = f"{symbol}_{interval}_{start.strftime('%Y%m%d')}_{end.strftime('%Y%m%d')}"
+                cache_file = os.path.join(CONFIG['data_dir'], f"cache_{cache_key}.pkl")
+                
+                # Проверка существования и актуальности кэша
+                if os.path.exists(cache_file):
+                    file_age = time.time() - os.path.getmtime(cache_file)
+                    if file_age < CONFIG['cache_ttl']:
+                        try:
+                            logger.info(f"Загрузка данных из кэша: {cache_file}")
+                            data = pd.read_pickle(cache_file)
+                            return data
+                        except Exception as e:
+                            logger.warning(f"Ошибка чтения из кэша: {e}, загружаем данные заново")
+            
+            # Пытаемся использовать API биржи, если настроено
+            if use_api and CONFIG['use_external_data']:
+                try:
+                    exchange_api = ExchangeAPI(CONFIG['exchange'])
+                    # Получаем данные через API биржи (ограничение по количеству свечей)
+                    api_data = await exchange_api.get_klines(symbol, interval, limit=1000)
+                    await exchange_api.close()
+                    
+                    if api_data is not None and not api_data.empty:
+                        # Сохраняем в кэш, если включено
+                        if CONFIG['use_cache']:
+                            os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+                            api_data.to_pickle(cache_file)
+                            logger.info(f"Данные сохранены в кэш: {cache_file}")
+                        return api_data
+                    else:
+                        logger.warning("API вернул пустые данные, переключаемся на YFinance")
+                except Exception as e:
+                    logger.warning(f"Ошибка при получении данных через API: {e}, переключаемся на YFinance")
+            
+            # Используем синхронный yf.download внутри асинхронного потока
+            data = await asyncio.to_thread(
+                yf.download,
+                symbol,
+                start=start,
+                end=end,
+                interval=interval,
+                progress=False
+            )
+            
+            if data.empty:
+                logger.warning("Получены пустые данные, повторная попытка...")
+                retries += 1
+                await asyncio.sleep(5 + retries * 2)  # Увеличение паузы с каждой попыткой
+                continue
+                
+            # Проверка целостности данных
+            if not all(col in data.columns for col in ['Open', 'High', 'Low', 'Close', 'Volume']):
+                logger.warning("Неполные данные, отсутствуют некоторые колонки")
+                retries += 1
+                await asyncio.sleep(5 + retries * 2)
+                continue
+            
+            # Проверка на аномалии, если включено
+            if CONFIG['anomaly_detection'] and len(data) > 50:
+                data = detect_and_handle_anomalies(data)
+            
+            # Проверка на наличие пробелов в данных
+            if data.isnull().values.any():
+                logger.info("В данных есть NaN значения, заполняем их")
+                # Используем более продвинутую интерполяцию для заполнения пропусков
+                data = fill_missing_values(data)
+                
+            # Проверка на дубликаты
+            if data.index.duplicated().any():
+                logger.info("Обнаружены дубликаты индексов, удаляем их")
+                data = data[~data.index.duplicated(keep='first')]
+                
+            # Проверка интервала данных
+            if data.index.to_series().diff().min() < pd.Timedelta(seconds=1):
+                logger.info("Проверка интервала данных")
+                # Убедимся, что интервалы одинаковые
+                freq = pd.infer_freq(data.index)
+                if freq:
+                    data = data.asfreq(freq, method='ffill')
+                
+            # Сохраняем в кэш, если включено
+            if CONFIG['use_cache']:
+                os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+                data.to_pickle(cache_file)
+                logger.info(f"Данные сохранены в кэш: {cache_file}")
+                
+            logger.info(f"Успешно загружено {len(data)} строк данных")
+            return data
+            
+        except Exception as e:
+            logger.error(f"Ошибка при загрузке данных: {e}")
+            retries += 1
+            if retries < max_retries:
+                wait_time = 5 * retries  # Увеличиваем время ожидания с каждой попыткой
+                logger.info(f"Ожидание {wait_time} секунд перед повторной попыткой...")
+                await asyncio.sleep(wait_time)
+            else:
+                logger.error(f"Не удалось загрузить данные после {max_retries} попыток")
+                return None
+
+def detect_and_handle_anomalies(df):
+    """Улучшенное обнаружение и обработка аномалий в данных без искажения волатильности"""
+    logger.info("Обнаружение аномалий в данных...")
+    
+    # Создаем копию для работы
+    df_copy = df.copy()
+    
+    # Готовим данные для анализа аномалий (только числовые столбцы)
+    anomaly_features = ['Open', 'High', 'Low', 'Close', 'Volume']
+    
+    # Проверяем наличие необходимых столбцов
+    missing_cols = [col for col in anomaly_features if col not in df_copy.columns]
+    if missing_cols:
+        logger.error(f"Отсутствуют необходимые столбцы для обнаружения аномалий: {missing_cols}")
+        return df_copy
+    
+    # Подготовка данных - работаем с логарифмическими доходностями вместо сырых цен
+    # Это важно для сохранения информации о волатильности
+    log_returns = np.column_stack([
+        np.log(df_copy['Open']).diff().values,
+        np.log(df_copy['High']).diff().values,
+        np.log(df_copy['Low']).diff().values,
+        np.log(df_copy['Close']).diff().values,
+        np.log1p(df_copy['Volume']).diff().values
+    ])
+    
+    # Заменяем NaN значения (первая строка после diff) на нули
+    log_returns[np.isnan(log_returns)] = 0
+    
+    # Масштабируем данные с помощью robust scaler
+    scaler = RobustScaler()
+    X_scaled = scaler.fit_transform(log_returns)
+    
+    # Создаем DataFrame для хранения всех обнаруженных аномалий
+    anomaly_df = pd.DataFrame(index=df_copy.index)
+    anomaly_df['is_anomaly'] = False
+    anomaly_df['anomaly_score'] = 0.0
+    anomaly_df['method'] = None
+    
+    # Общее количество аномалий
+    total_anomaly_count = 0
+    
+    # Применяем разные методы обнаружения аномалий
+    if 'isolation_forest' in CONFIG['anomaly_methods']:
+        try:
+            # Isolation Forest для обнаружения аномалий
+            # Уменьшаем contamination для выявления только очень явных аномалий
+            iso_forest = IsolationForest(
+                contamination=min(CONFIG['contamination'], 0.05),  # Ограничиваем до 5% для более строгого отбора
+                random_state=42,
+                n_jobs=-1,
+                max_samples='auto'
+            )
+            
+            # Предсказываем аномалии на масштабированных данных
+            anomaly_scores = iso_forest.fit_predict(X_scaled)
+            # -1 для аномалий, 1 для нормальных значений
+            anomaly_indices = np.where(anomaly_scores == -1)[0]
+            
+            if len(anomaly_indices) > 0:
+                logger.info(f"Найдено {len(anomaly_indices)} аномалий с помощью Isolation Forest")
+                
+                # Отмечаем аномалии в DataFrame
+                for idx in anomaly_indices:
+                    if idx < len(anomaly_df):
+                        anomaly_df.iloc[idx, anomaly_df.columns.get_indexer(['is_anomaly'])] = True
+                        anomaly_df.iloc[idx, anomaly_df.columns.get_indexer(['method'])] = 'isolation_forest'
+                
+                total_anomaly_count += len(anomaly_indices)
+                
+                # Записываем дополнительную информацию для дальнейшего анализа
+                decision_scores = iso_forest.decision_function(X_scaled)
+                for idx in range(len(decision_scores)):
+                    if idx < len(anomaly_df):
+                        anomaly_df.iloc[idx, anomaly_df.columns.get_indexer(['anomaly_score'])] = -decision_scores[idx]
+                
+        except Exception as e:
+            logger.error(f"Ошибка при использовании Isolation Forest: {e}")
+            logger.error(traceback.format_exc())
+    
+    if 'dbscan' in CONFIG['anomaly_methods']:
+        try:
+            # Нормализация данных для DBSCAN
+            from sklearn.preprocessing import RobustScaler
+            X_scaled = RobustScaler().fit_transform(X)
+            
+            # DBSCAN для обнаружения аномалий с адаптивным eps
+            # Используем адаптивный eps на основе распределения данных
+            from sklearn.neighbors import NearestNeighbors
+            neighbors = NearestNeighbors(n_neighbors=min(20, len(X_scaled) // 10))
+            neighbors_fit = neighbors.fit(X_scaled)
+            distances, _ = neighbors_fit.kneighbors(X_scaled)
+            
+            # Определяем eps как percentile расстояний между точками
+            eps = np.percentile(distances[:, -1], 95)  # 95-й перцентиль
+            
+            logger.info(f"Адаптивный eps для DBSCAN: {eps:.4f}")
+            
+            # Выполняем DBSCAN с адаптивными параметрами
+            dbscan = DBSCAN(
+                eps=eps, 
+                min_samples=max(5, int(len(X_scaled) * 0.01)),  # Адаптивный min_samples
+                n_jobs=-1
+            )
+            clusters = dbscan.fit_predict(X_scaled)
+            
+            # -1 для аномалий (точки, не входящие ни в один кластер)
+            anomaly_indices = np.where(clusters == -1)[0]
+            
+            if len(anomaly_indices) > 0:
+                logger.info(f"Найдено {len(anomaly_indices)} аномалий с помощью DBSCAN")
+                
+                # Отмечаем аномалии в DataFrame
+                for idx in anomaly_indices:
+                    if idx < len(anomaly_df):
+                        # Если уже отмечена как аномалия Isolation Forest, оставляем
+                        if not anomaly_df.iloc[idx]['is_anomaly']:
+                            anomaly_df.iloc[idx, anomaly_df.columns.get_indexer(['is_anomaly'])] = True
+                            anomaly_df.iloc[idx, anomaly_df.columns.get_indexer(['method'])] = 'dbscan'
+                
+                total_anomaly_count += len(anomaly_indices)
+                
+        except Exception as e:
+            logger.error(f"Ошибка при использовании DBSCAN: {e}")
+            logger.error(traceback.format_exc())
+    
+    # Логируем общую статистику
+    logger.info(f"Всего обнаружено {total_anomaly_count} аномалий")
+    
+    # Ограничиваем максимальное количество аномалий для безопасности
+    max_anomalies = int(len(df_copy) * 0.05)  # Максимум 5% от всех данных
+    if total_anomaly_count > max_anomalies:
+        logger.warning(f"Слишком много аномалий! Ограничиваем до {max_anomalies} (5% данных)")
+        
+        # Сортируем по степени аномальности и берем только самые выраженные аномалии
+        top_anomalies = anomaly_df.sort_values('anomaly_score', ascending=False).head(max_anomalies)
+        anomaly_df['is_anomaly'] = False
+        anomaly_df.loc[top_anomalies.index, 'is_anomaly'] = True
+    
+    # Получаем индексы аномалий
+    anomaly_rows = anomaly_df[anomaly_df['is_anomaly']].index
+    
+    if len(anomaly_rows) > 0:
+        logger.info(f"Обработка {len(anomaly_rows)} аномалий")
+        
+        # Стратегия обработки аномалий: создаем маркер аномалий для использования в обучении
+        # НО НЕ ЗАМЕНЯЕМ РЕАЛЬНЫЕ ДАННЫЕ - это сохраняет информацию о волатильности
+        df_copy['is_anomaly'] = anomaly_df['is_anomaly']
+        
+        # Для OHLC данных мы не делаем замены, а только маркируем аномалии
+        # Это позволяет модели учиться на реальных данных, включая выбросы и экстремальные движения рынка
+        
+        # Только для объема делаем обработку очень экстремальных значений (>10x от медианы)
+        for idx in anomaly_rows:
+            try:
+                # Находим позицию индекса
+                if isinstance(df_copy.index, pd.DatetimeIndex):
+                    # Для временного индекса находим точное соответствие
+                    row_mask = df_copy.index == idx
+                    if not any(row_mask):
+                        continue
+                else:
+                    # Для обычного индекса используем get_loc
+                    row_mask = df_copy.index.get_loc(idx)
+                
+                # Берем медиану объема за предыдущие 10 баров
+                if isinstance(row_mask, (slice, np.ndarray, list, pd.Series)):
+                    row_idx = np.where(row_mask)[0][0]
+                else:
+                    row_idx = row_mask
+                
+                # Только для экстремально аномальных объемов (в 10+ раз от медианы)
+                if row_idx > 10:
+                    median_volume = np.median(df_copy['Volume'].iloc[max(0, row_idx-10):row_idx].values)
+                    current_volume = df_copy.iloc[row_idx]['Volume']
+                    
+                    if current_volume > median_volume * 10:
+                        # Только для очень экстремальных значений объема выполняем обработку
+                        # Например, ограничиваем его до 5-кратного медианного значения
+                        df_copy.iloc[row_idx, df_copy.columns.get_indexer(['Volume'])] = median_volume * 5
+                        logger.info(f"Обработка экстремального объема: {current_volume:.2f} -> {median_volume * 5:.2f}")
+                    
+                    # ВАЖНО: Для цен OHLC никаких замен не делаем, сохраняем реальную волатильность
+                    
+            except Exception as e:
+                logger.error(f"Ошибка при обработке аномалии {idx}: {e}")
+                logger.error(traceback.format_exc())
+    
+    # Экспортируем информацию об аномалиях для анализа
+    anomaly_export_path = os.path.join(CONFIG['data_dir'], 'anomalies.csv')
+    anomaly_df.to_csv(anomaly_export_path)
+    logger.info(f"Информация об аномалиях сохранена в {anomaly_export_path}")
+    
+    # Возвращаем датафрейм с добавленным маркером аномалий
+    # Теперь модель может учитывать маркер аномалий как дополнительный признак
+    return df_copy
+
+def fill_missing_values(df):
+    """Улучшенное заполнение пропущенных значений с использованием различных методов"""
+    # Создаем копию для работы
+    df_copy = df.copy()
+    
+    # Проверяем, есть ли пропущенные значения
+    if not df_copy.isnull().values.any():
+        return df_copy
+    
+    logger.info("Заполнение пропущенных значений...")
+    
+    # Для OHLC используем кубическую интерполяцию
+    for col in ['Open', 'High', 'Low', 'Close']:
+        if df_copy[col].isnull().any():
+            # Сначала пробуем кубическую интерполяцию
+            try:
+                df_copy[col] = df_copy[col].interpolate(method='cubic')
+            except:
+                # Если не работает, используем линейную
+                df_copy[col] = df_copy[col].interpolate(method='linear')
+    
+    # Для объема используем более простую линейную интерполяцию
+    if 'Volume' in df_copy.columns and df_copy['Volume'].isnull().any():
+        df_copy['Volume'] = df_copy['Volume'].interpolate(method='linear')
+    
+    # Проверим, остались ли NaN значения (например, в начале или конце серии)
+    if df_copy.isnull().values.any():
+        # Заполняем оставшиеся значения вперед, затем назад
+        df_copy = df_copy.fillna(method='ffill').fillna(method='bfill')
+    
+    return df_copy
+
+class ResidualBlock(Layer):
+    """Остаточный блок для TCN"""
+    
+    def __init__(self, dilation_rate, nb_filters, kernel_size, 
+                 padding, dropout_rate=0.0, use_weight_norm=False):
+        super(ResidualBlock, self).__init__()
+        self.dilation_rate = dilation_rate
+        self.nb_filters = nb_filters
+        self.kernel_size = kernel_size
+        self.padding = padding
+        self.dropout_rate = dropout_rate
+        self.use_weight_norm = use_weight_norm
+        self.supports_masking = True
+        
+        self.dilated_conv1 = Conv1D(
+            filters=nb_filters,
+            kernel_size=kernel_size,
+            dilation_rate=dilation_rate,
+            padding=padding,
+            kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5)
+        )
+        self.bn1 = BatchNormalization()
+        self.activation1 = tf.keras.layers.Activation('relu')
+        self.dropout1 = Dropout(dropout_rate)
+        
+        self.dilated_conv2 = Conv1D(
+            filters=nb_filters,
+            kernel_size=kernel_size,
+            dilation_rate=dilation_rate,
+            padding=padding,
+            kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5)
+        )
+        self.bn2 = BatchNormalization()
+        self.activation2 = tf.keras.layers.Activation('relu')
+        self.dropout2 = Dropout(dropout_rate)
+        
+        self.downsample = None
+        self.bn3 = None
+        if self.nb_filters != nb_filters:
+            self.downsample = Conv1D(
+                filters=nb_filters,
+                kernel_size=1, 
+                padding='same',
+                kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5)
+            )
+            self.bn3 = BatchNormalization()
+            
+    def call(self, inputs, training=None):
+        residual = inputs
+        
+        # Первая свертка
+        x = self.dilated_conv1(inputs)
+        x = self.bn1(x, training=training)
+        x = self.activation1(x)
+        x = self.dropout1(x, training=training)
+        
+        # Вторая свертка
+        x = self.dilated_conv2(x)
+        x = self.bn2(x, training=training)
+        x = self.activation2(x)
+        x = self.dropout2(x, training=training)
+        
+        # Остаточное соединение
+        if self.downsample is not None:
+            residual = self.downsample(residual)
+            residual = self.bn3(residual, training=training)
+            
+        return x + residual
+
+class TCN(Layer):
+    """Временная свёрточная сеть (Temporal Convolutional Network)"""
+    
+    def __init__(self, nb_filters, kernel_size, nb_stacks,
+                 dilations, padding='causal', dropout_rate=0.0,
+                 use_weight_norm=False, return_sequences=False):
+        super(TCN, self).__init__()
+        self.nb_filters = nb_filters
+        self.kernel_size = kernel_size
+        self.nb_stacks = nb_stacks
+        self.dilations = dilations
+        self.padding = padding
+        self.dropout_rate = dropout_rate
+        self.use_weight_norm = use_weight_norm
+        self.return_sequences = return_sequences
+        self.supports_masking = True
+        
+        self.residual_blocks = []
+        for s in range(nb_stacks):
+            for d in dilations:
+                self.residual_blocks.append(
+                    ResidualBlock(
+                        dilation_rate=d,
+                        nb_filters=nb_filters,
+                        kernel_size=kernel_size,
+                        padding=padding,
+                        dropout_rate=dropout_rate,
+                        use_weight_norm=use_weight_norm
+                    )
+                )
+                
+    def call(self, inputs, training=None):
+        x = inputs
+        for block in self.residual_blocks:
+            x = block(x, training=training)
+            
+        if not self.return_sequences:
+            # Используем только последний временной шаг
+            x = x[:, -1, :]
+            
+        return x
+
+class TimeSformerBlock(Layer):
+    """Улучшенный блок трансформера для временных рядов"""
+    
+    def __init__(self, embed_dim, num_heads, ff_dim, rate=0.1):
+        super(TimeSformerBlock, self).__init__()
+        self.att = tf.keras.layers.MultiHeadAttention(
+            num_heads=num_heads, key_dim=embed_dim, dropout=rate
+        )
+        self.ffn = tf.keras.Sequential([
+            Dense(ff_dim, activation="gelu", kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5)),
+            Dropout(rate),
+            Dense(embed_dim, kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5))
+        ])
+        self.layernorm1 = LayerNormalization(epsilon=1e-6)
+        self.layernorm2 = LayerNormalization(epsilon=1e-6)
+        self.dropout1 = Dropout(rate)
+        self.dropout2 = Dropout(rate)
+        
+    def call(self, inputs, training=None):
+        # Добавляем позиционное кодирование (можно реализовать отдельным методом)
+        attention_output = self.att(inputs, inputs)
+        attention_output = self.dropout1(attention_output, training=training)
+        out1 = self.layernorm1(inputs + attention_output)
+        
+        ffn_output = self.ffn(out1)
+        ffn_output = self.dropout2(ffn_output, training=training)
+        return self.layernorm2(out1 + ffn_output)
+
+def create_tcn_model(input_shape, num_classes=3):
+    """Создание модели с Temporal Convolutional Network (TCN)"""
+    input_layer = Input(shape=input_shape)
+    
+    # TCN блок с экспоненциально растущими дилатациями
+    tcn = TCN(
+        nb_filters=64,
+        kernel_size=3,
+        nb_stacks=1,
+        dilations=[1, 2, 4, 8, 16, 32, 64],
+        padding='causal',
+        dropout_rate=0.2,
+        return_sequences=True
+    )(input_layer)
+    
+    # Глобальный пулинг
+    pooled = GlobalAveragePooling1D()(tcn)
+    
+    # Полносвязные слои
+    x = Dense(128, activation='relu', kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5))(pooled)
+    x = BatchNormalization()(x)
+    x = Dropout(0.3)(x)
+    
+    x = Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5))(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.2)(x)
+    
+    outputs = Dense(num_classes, activation='softmax')(x)
+    
+    model = Model(inputs=input_layer, outputs=outputs)
+    
+    # Оптимизатор с Cosine Decay и Restart
+    lr_schedule = CosineDecayRestarts(
+        initial_learning_rate=0.001,
+        first_decay_steps=1000,
+        alpha=0.0001
+    )
+    
+    optimizer = tfa.optimizers.RectifiedAdam(
+        learning_rate=lr_schedule,
+        weight_decay=0.0001,
+        total_steps=10000,
+        warmup_proportion=0.1,
+        min_lr=0.00001
+    )
+    
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy', tf.keras.metrics.F1Score(num_classes=num_classes, average='macro')]
+    )
+    
+    return model
+
+def create_transformer_model(input_shape, num_classes=3):
+    """Создание модели на основе трансформера для временных рядов"""
+    input_layer = Input(shape=input_shape)
+    
+    # Последовательность блоков трансформера
+    x = input_layer
+    for _ in range(4):  # 4 блока трансформера
+        x = TimeSformerBlock(
+            embed_dim=input_shape[-1],  # Размерность фичей
+            num_heads=8,  # Количество голов в механизме внимания
+            ff_dim=256,   # Размерность скрытого слоя в FFN
+            rate=0.1      # Dropout rate
+        )(x)
+    
+    # Глобальный пулинг
+    pooled = GlobalAveragePooling1D()(x)
+    
+    # Полносвязные слои
+    x = Dense(128, activation='relu', kernel_regularizer=l1_l2(l1=1e-5, l2=1e-5))(pooled)
+    x = BatchNormalization()(x)
+    x = Dropout(0.3)(x)
+    
+    outputs = Dense(num_classes, activation='softmax')(x)
+    
+    model = Model(inputs=input_layer, outputs=outputs)
+    
+    # Оптимизатор с адаптивной скоростью обучения
+    optimizer = tfa.optimizers.AdamW(
+        learning_rate=0.001,
+        weight_decay=0.0001,
+        beta_1=0.9,
+        beta_2=0.999,
+        epsilon=1e-7
+    )
+    
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy', tf.keras.metrics.F1Score(num_classes=num_classes, average='macro')]
+    )
+    
+    return model
+
+def create_hybrid_model(input_shape, num_classes=3):
+    """Создание улучшенной гибридной модели с TCN, трансформерной архитектурой и CNN"""
+    # Входные данные
+    input_layer = tf.keras.layers.Input(shape=input_shape)
+    
+    # 1. CNN ветвь для извлечения локальных паттернов
+    conv_x = Conv1D(filters=64, kernel_size=3, padding='same', activation='relu')(input_layer)
+    conv_x = BatchNormalization()(conv_x)
+    conv_x = MaxPooling1D(pool_size=2)(conv_x)
+    conv_x = Conv1D(filters=128, kernel_size=5, padding='same', activation='relu')(conv_x)
+    conv_x = BatchNormalization()(conv_x)
+    conv_x = MaxPooling1D(pool_size=2)(conv_x)
+    
+    # 2. TCN ветвь для обнаружения долгосрочных зависимостей
+    tcn_x = TCN(
+        nb_filters=64,
+        kernel_size=3,
+        nb_stacks=1,
+        dilations=[1, 2, 4, 8, 16],
+        padding='causal',
+        dropout_rate=0.2,
+        return_sequences=True
+    )(input_layer)
+    
+    # 3. Transformer блок для обнаружения долгосрочных зависимостей
+    transformer_x = input_layer
+    for i in range(2):  # 2 блока трансформера
+        transformer_x = TimeSformerBlock(
+            embed_dim=input_shape[-1],  # Размерность фичей
+            num_heads=8,
+            ff_dim=256,
+            rate=0.1
+        )(transformer_x)
+    
+    # 4. LSTM ветвь для последовательного анализа
+    lstm_x = Bidirectional(LSTM(128, return_sequences=True, 
+                          kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001),
+                          recurrent_regularizer=l1_l2(l1=0.0001, l2=0.0001)))(input_layer)
+    lstm_x = BatchNormalization()(lstm_x)
+    lstm_x = Dropout(0.3)(lstm_x)
+    lstm_x = Bidirectional(LSTM(64))(lstm_x)
+    lstm_x = BatchNormalization()(lstm_x)
+    lstm_x = Dropout(0.3)(lstm_x)
+    
+    # Сжатие выходов трансформера
+    transformer_flattened = GlobalAveragePooling1D()(transformer_x)
+    
+    # Сжатие выходов TCN
+    tcn_flattened = GlobalAveragePooling1D()(tcn_x)
+    
+    # Сжатие выходов CNN
+    conv_flattened = Flatten()(conv_x)
+    
+    # Объединение всех ветвей
+    merged = tf.keras.layers.concatenate([lstm_x, transformer_flattened, tcn_flattened, conv_flattened])
+    
+    # Общие полносвязные слои с улучшенной регуляризацией
+    x = Dense(256, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001))(merged)
+    x = BatchNormalization()(x)
+    x = Dropout(0.4)(x)  # Увеличенный дропаут для лучшей регуляризации
+    x = Dense(128, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001))(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.3)(x)
+    x = Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001))(x)
+    x = BatchNormalization()(x)
+    x = Dropout(0.2)(x)
+    
+    # Выходной слой 
+    output = Dense(num_classes, activation='softmax')(x)
+    
+    # Создание модели
+    model = tf.keras.models.Model(inputs=input_layer, outputs=output)
+    
+    # Оптимизатор Ranger (комбинация RAdam и LookAhead)
+    optimizer = tfa.optimizers.RectifiedAdam(
+        learning_rate=0.001,
+        weight_decay=0.0001,
+        total_steps=10000,
+        warmup_proportion=0.1,
+        min_lr=0.00001
+    )
+    optimizer = tfa.optimizers.Lookahead(optimizer, sync_period=6, slow_step_size=0.5)
+    
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy', tf.keras.metrics.F1Score(num_classes=num_classes, average='macro')]
+    )
+    
+    return model
+
+def create_model(input_shape, num_classes=3):
+    """Создание оптимизированной модели с регуляризацией"""
+    model = Sequential([
+        # Первый слой LSTM с двунаправленной обработкой
+        Bidirectional(LSTM(128, return_sequences=True, 
+                          kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001),
+                          recurrent_regularizer=l1_l2(l1=0.0001, l2=0.0001)),
+                    input_shape=input_shape),
+        BatchNormalization(),
+        Dropout(0.3),
+        
+        # Второй слой LSTM
+        Bidirectional(LSTM(64, kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001))),
+        BatchNormalization(),
+        Dropout(0.3),
+        
+        # Полносвязные слои
+        Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001)),
+        BatchNormalization(),
+        Dropout(0.2),
+        
+        Dense(32, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001)),
+        BatchNormalization(),
+        Dropout(0.2),
+        
+        # Выходной слой
+        Dense(num_classes, activation='softmax')
+    ])
+
+    # Оптимизатор с ограничением нормы градиентов
+    optimizer = Adam(learning_rate=0.001, clipnorm=1.0)
+    
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+    
+    return model
+
+def feature_selection(X_train, y_train, X_test, n_features=50):
+    """Отбор важных признаков с помощью Random Forest с предотвращением утечки данных"""
+    logger.info(f"Запуск процесса отбора признаков, целевое количество: {n_features}")
+    
+    # Подготовка данных для Random Forest
+    X_train_reshaped = X_train.reshape(X_train.shape[0], -1)
+    X_test_reshaped = X_test.reshape(X_test.shape[0], -1)
+    
+    # ВАЖНО: Отбор признаков должен производиться только на тренировочных данных!
+    # Ограничиваем количество признаков, чтобы избежать переобучения
+    max_features = min(n_features, X_train_reshaped.shape[1] // 3)
+    
+    # Используем только тренировочные данные для отбора признаков
+    # чтобы избежать утечки информации из тестового набора
+    rf = RandomForestClassifier(
+        n_estimators=100, 
+        max_depth=10,          # Ограничиваем глубину для предотвращения переобучения
+        min_samples_split=5,   # Минимальное количество образцов для разделения узла
+        min_samples_leaf=5,    # Минимальное количество образцов в листе
+        max_features='sqrt',   # Автоматический отбор признаков в каждом разделении
+        random_state=42, 
+        n_jobs=-1,
+        class_weight='balanced'  # Учитываем дисбаланс классов
+    )
+    
+    # Используем TimeSeriesSplit для валидации во временном ряду
+    # Используем только по 1 фолду, чтобы избежать кросс-загрязнения
+    # между тренировочными и валидационными наборами
+    tscv = TimeSeriesSplit(n_splits=3, test_size=len(X_train) // 6)
+    
+    # Создаем словарь для хранения важности признаков для каждого фолда
+    importances_dict = {}
+    fold_scores = []
+    
+    # Проходим по фолдам временного ряда
+    # Каждый фолд обрабатывается полностью независимо
+    for i, (train_idx, val_idx) in enumerate(tscv.split(X_train_reshaped)):
+        # Используем только текущий фолд, чтобы избежать утечки между фолдами
+        X_fold_train, X_fold_val = X_train_reshaped[train_idx], X_train_reshaped[val_idx]
+        y_fold_train, y_fold_val = y_train[train_idx], y_train[val_idx]
+        
+        # Для каждого фолда запускаем независимую модель
+        fold_rf = RandomForestClassifier(
+            n_estimators=100, 
+            max_depth=10,
+            min_samples_split=5,
+            min_samples_leaf=5,
+            max_features='sqrt',
+            random_state=42+i,  # Разные seed для каждого фолда
+            n_jobs=-1,
+            class_weight='balanced'
+        )
+        
+        # Обучаем модель только на текущем фолде
+        fold_rf.fit(X_fold_train, y_fold_train)
+        
+        # Сохраняем важность признаков
+        fold_importances = fold_rf.feature_importances_
+        importances_dict[f'fold_{i}'] = fold_importances
+        
+        # Выводим производительность на валидационном наборе
+        val_score = fold_rf.score(X_fold_val, y_fold_val)
+        fold_scores.append(val_score)
+        logger.info(f"Fold {i+1} validation score: {val_score:.4f}")
+    
+    # Используем важность признаков только из лучшего фолда
+    # или усредняем по фолдам с хорошими результатами
+    if len(fold_scores) > 0:
+        best_fold_idx = np.argmax(fold_scores)
+        logger.info(f"Используем важность признаков из лучшего фолда ({best_fold_idx+1}) с оценкой {fold_scores[best_fold_idx]:.4f}")
+        selected_importances = importances_dict[f'fold_{best_fold_idx}']
+    else:
+        # Усредняем важность признаков по всем фолдам
+        selected_importances = np.mean(list(importances_dict.values()), axis=0)
+    
+    # Получаем индексы самых важных признаков
+    indices = np.argsort(selected_importances)[::-1]
+    
+    # Логируем топ-10 признаков
+    feature_indices = np.arange(X_train_reshaped.shape[1])
+    top_features = [(feature_indices[i], selected_importances[i]) for i in indices[:10]]
+    logger.info(f"Топ-10 признаков: {top_features}")
+    
+    # Выбираем топ-N признаков, но не более max_features
+    n_features = min(n_features, max_features)
+    top_indices = indices[:n_features]
+    
+    # Создаем маску признаков для последующего применения
+    feature_mask = np.zeros(X_train_reshaped.shape[1], dtype=bool)
+    feature_mask[top_indices] = True
+    
+    # Применяем маску к обоим наборам данных
+    X_train_selected = X_train_reshaped[:, feature_mask]
+    X_test_selected = X_test_reshaped[:, feature_mask]
+    
+    # Возвращаем отобранные признаки в нужной форме для LSTM
+    seq_length = X_train.shape[1]
+    
+    # Вычисляем количество фичей на основе выбранных признаков
+    n_features_selected = X_train_selected.shape[1] // seq_length
+    if n_features_selected == 0:
+        # Если выбрано мало признаков, корректируем
+        n_features_selected = 1
+        logger.warning("Выбрано слишком мало признаков, корректируем до 1 признака на временной шаг")
+    
+    # Проверяем, что количество признаков делится нацело на длину последовательности
+    if X_train_selected.shape[1] % seq_length != 0:
+        # Выбираем такое количество признаков, которое делится нацело на seq_length
+        n_features_total = (X_train_selected.shape[1] // seq_length) * seq_length
+        X_train_selected = X_train_selected[:, :n_features_total]
+        X_test_selected = X_test_selected[:, :n_features_total]
+        n_features_selected = n_features_total // seq_length
+    
+    # Решейпим обратно для LSTM
+    X_train_reshaped = X_train_selected.reshape(X_train.shape[0], seq_length, n_features_selected)
+    X_test_reshaped = X_test_selected.reshape(X_test.shape[0], seq_length, n_features_selected)
+    
+    logger.info(f"Завершен отбор признаков: исходное количество - {X_train.shape[2]}, выбрано - {n_features_selected}")
+    
+    return X_train_reshaped, X_test_reshaped, feature_mask
+
+def enhanced_preprocessing(df, fetch_external_data=True):
+    """Расширенная предобработка данных с дополнительными техническими индикаторами и внешними данными, 
+    без утечки данных"""
+    logger.info("Начало предобработки данных с улучшениями")
+    
+    # Проверка сортировки данных по времени
+    if not df.index.is_monotonic_increasing:
+        logger.warning("Данные не отсортированы по времени, выполняется сортировка")
+        df = df.sort_index()
+    
+    # Создаем копию данных, чтобы избежать предупреждений о копировании части датафрейма
+    df_features = df.copy()
+    
+    # Определение рыночного режима (тренд, боковик, высокая волатильность)
+    def detect_market_regime(price_data, window=20):
+        # Расчет волатильности без утечек (используем только известные данные)
+        volatility = price_data['Close'].pct_change().rolling(window=window, min_periods=window).std()
+        
+        # Расчет тренда только на основе прошлых данных
+        sma_short = talib.SMA(price_data['Close'], timeperiod=20)
+        sma_long = talib.SMA(price_data['Close'], timeperiod=50)
+        trend_strength = (sma_short - sma_long).abs() / price_data['Close']
+        
+        # Определяем режимы рынка
+        regimes = pd.DataFrame(index=price_data.index)
+        # Используем только известные данные для квантилей
+        vols = volatility.dropna()
+        trends = trend_strength.dropna()
+        
+        if len(vols) > 3 and len(trends) > 3:
+            # Чтобы избежать утечки, не используем весь набор данных для определения квантилей
+            # Вместо этого используем скользящие окна
+            vol_quantiles = []
+            trend_quantiles = []
+            
+            for i in range(len(price_data)):
+                if i < window:  # Для первых точек используем доступные данные
+                    vol_q = 'Medium'  # Значение по умолчанию
+                    trend_q = 'Weak_Trend'  # Значение по умолчанию
+                else:
+                    # Для каждой точки используем только предыдущие данные
+                    past_vols = volatility.iloc[max(0, i-window*3):i]
+                    past_trends = trend_strength.iloc[max(0, i-window*3):i]
+                    
+                    if len(past_vols.dropna()) > 3:
+                        # Определяем квантили на основе прошлых данных
+                        vol_thresholds = past_vols.dropna().quantile([0.33, 0.66])
+                        current_vol = volatility.iloc[i]
+                        
+                        if pd.isna(current_vol):
+                            vol_q = 'Medium'
+                        elif current_vol <= vol_thresholds.iloc[0]:
+                            vol_q = 'Low'
+                        elif current_vol <= vol_thresholds.iloc[1]:
+                            vol_q = 'Medium'
+                        else:
+                            vol_q = 'High'
+                    else:
+                        vol_q = 'Medium'
+                        
+                    if len(past_trends.dropna()) > 3:
+                        trend_thresholds = past_trends.dropna().quantile([0.33, 0.66])
+                        current_trend = trend_strength.iloc[i]
+                        
+                        if pd.isna(current_trend):
+                            trend_q = 'Weak_Trend'
+                        elif current_trend <= trend_thresholds.iloc[0]:
+                            trend_q = 'Sideways'
+                        elif current_trend <= trend_thresholds.iloc[1]:
+                            trend_q = 'Weak_Trend'
+                        else:
+                            trend_q = 'Strong_Trend'
+                    else:
+                        trend_q = 'Weak_Trend'
+                
+                vol_quantiles.append(vol_q)
+                trend_quantiles.append(trend_q)
+            
+            regimes['Volatility_Regime'] = vol_quantiles
+            regimes['Trend_Regime'] = trend_quantiles
+            regimes['Market_Regime'] = regimes['Volatility_Regime'] + '_' + regimes['Trend_Regime']
+            
+            # Числовые признаки для режимов
+            regime_dummies = pd.get_dummies(regimes['Market_Regime'], prefix='Regime')
+            return pd.concat([regimes, regime_dummies], axis=1)
+        else:
+            logger.warning("Недостаточно данных для определения режимов рынка")
+            return pd.DataFrame(index=price_data.index)
+    
+    # Асинхронная функция для получения внешних данных
+    async def get_external_data(start_date, end_date):
+        # В этой реализации можно добавить API для получения макроэкономических данных,
+        # новостных индикаторов, данных о корреляциях с другими активами и т.д.
+        # Для демонстрации добавим несколько синтетических индикаторов
+        
+        date_range = pd.date_range(start=start_date, end=end_date, freq='D')
+        external_df = pd.DataFrame(index=date_range)
+        
+        # Применяем фиксированный seed для воспроизводимости тестирования
+        np.random.seed(42)
+        # Имитация макроэкономических индикаторов
+        external_df['Market_Sentiment'] = np.random.normal(0, 1, len(date_range))
+        external_df['Interest_Rate'] = np.random.uniform(0.01, 0.05, len(date_range))
+        external_df['Inflation_Rate'] = np.random.uniform(0.02, 0.04, len(date_range))
+        external_df['USD_Index'] = np.random.normal(100, 5, len(date_range))
+        # Восстанавливаем random seed
+        np.random.seed(None)
+        
+        return external_df
+        
+    # Основные свечные паттерны (ограничиваем количество для снижения переобучения)
+    candle_patterns = {
+        'CDLDOJI': talib.CDLDOJI,
+        'CDLENGULFING': talib.CDLENGULFING,
+        'CDLHAMMER': talib.CDLHAMMER,
+        'CDLHARAMI': talib.CDLHARAMI,
+        'CDLMORNINGSTAR': talib.CDLMORNINGSTAR,
+        'CDLEVENINGSTAR': talib.CDLEVENINGSTAR,
+        'CDLSHOOTINGSTAR': talib.CDLSHOOTINGSTAR,
+        'CDLMARUBOZU': talib.CDLMARUBOZU,
+        'CDLSPINNINGTOP': talib.CDLSPINNINGTOP
+    }
+    
+    # Копируем данные, чтобы не изменять оригинальный DataFrame
+    df_features = df.copy()
+    
+    # Добавляем основные технические индикаторы с параметром min_periods для предотвращения утечки данных
+    # RSI и другие индикаторы - используем полные периоды для избежания утечки
+    df_features['RSI'] = talib.RSI(df['Close'], timeperiod=14)
+    df_features['RSI_7'] = talib.RSI(df['Close'], timeperiod=7)
+    df_features['RSI_21'] = talib.RSI(df['Close'], timeperiod=21)
+    
+    # Для индикаторов, вычисляемых через rolling(), обязательно указываем min_periods равным полному периоду
+    # MACD
+    df_features['MACD'], df_features['MACD_Signal'], df_features['MACD_Hist'] = talib.MACD(
+        df['Close'], fastperiod=12, slowperiod=26, signalperiod=9)
+    
+    # Bollinger Bands
+    df_features['BB_Upper'], df_features['BB_Middle'], df_features['BB_Lower'] = talib.BBANDS(
+        df['Close'], timeperiod=20, nbdevup=2, nbdevdn=2)
+    # Избегаем деления на ноль для BB_Width
+    df_features['BB_Width'] = (df_features['BB_Upper'] - df_features['BB_Lower']) / df_features['BB_Middle'].replace(0, np.nan)
+    
+    # ATR - показатель волатильности, обязательно с полным периодом
+    df_features['ATR'] = talib.ATR(df['High'], df['Low'], df['Close'], timeperiod=14)
+    df_features['ATR_Percent'] = df_features['ATR'] / df['Close'].replace(0, np.nan) * 100
+    
+    # Ichimoku Cloud индикаторы (используем без будущих данных)
+    # Используем полные периоды для расчетов
+    high_9 = df['High'].rolling(window=9, min_periods=9).max()
+    low_9 = df['Low'].rolling(window=9, min_periods=9).min()
+    df_features['Tenkan_sen'] = (high_9 + low_9) / 2  # Конверсионная линия
+    
+    high_26 = df['High'].rolling(window=26, min_periods=26).max()
+    low_26 = df['Low'].rolling(window=26, min_periods=26).min()
+    df_features['Kijun_sen'] = (high_26 + low_26) / 2  # Базовая линия
+    
+    # Полностью исключаем индикаторы с прямой утечкой данных
+    # Senkou Span A, Senkou Span B, Chikou Span - не используем, т.к. они включают информацию о будущем
+    
+    # Скользящие средние - оставляем только наиболее информативные периоды
+    # Обязательно используем полный период для предотвращения утечки данных
+    for period in [10, 20, 50, 200]:
+        df_features[f'SMA_{period}'] = talib.SMA(df['Close'], timeperiod=period)
+        df_features[f'EMA_{period}'] = talib.EMA(df['Close'], timeperiod=period)
+        
+        # Маркируем первые N баров как NaN для предотвращения утечки
+        df_features[f'SMA_{period}'].iloc[:period] = np.nan
+        df_features[f'EMA_{period}'].iloc[:period] = np.nan
+    
+    # Пересечения MA - только для ключевых соотношений
+    # Используем только там, где оба индикатора уже рассчитаны (не NaN)
+    for short_period, long_period in [(10, 50), (50, 200)]:
+        mask = (~df_features[f'SMA_{short_period}'].isna()) & (~df_features[f'SMA_{long_period}'].isna())
+        df_features[f'SMA_{short_period}_{long_period}_Cross'] = np.nan
+        df_features.loc[mask, f'SMA_{short_period}_{long_period}_Cross'] = np.where(
+            df_features.loc[mask, f'SMA_{short_period}'] > df_features.loc[mask, f'SMA_{long_period}'], 1, -1)
+        
+        mask = (~df_features[f'EMA_{short_period}'].isna()) & (~df_features[f'EMA_{long_period}'].isna())
+        df_features[f'EMA_{short_period}_{long_period}_Cross'] = np.nan
+        df_features.loc[mask, f'EMA_{short_period}_{long_period}_Cross'] = np.where(
+            df_features.loc[mask, f'EMA_{short_period}'] > df_features.loc[mask, f'EMA_{long_period}'], 1, -1)
+    
+    # Расстояние до MA (нормализованное) - только где MA уже рассчитаны
+    for period in [20, 50, 200]:
+        df_features[f'Close_Dist_SMA_{period}'] = np.nan
+        mask = ~df_features[f'SMA_{period}'].isna()
+        df_features.loc[mask, f'Close_Dist_SMA_{period}'] = (
+            df.loc[mask, 'Close'] - df_features.loc[mask, f'SMA_{period}']
+        ) / df_features.loc[mask, f'SMA_{period}'].replace(0, np.nan) * 100
+    
+    # Волатильность с min_periods для предотвращения утечки на границах окна
+    df_features['Daily_Return'] = df['Close'].pct_change()
+    for period in [5, 14, 30]:
+        # Обязательно указываем min_periods равным полному периоду
+        df_features[f'Volatility_{period}'] = df_features['Daily_Return'].rolling(window=period, min_periods=period).std()
+    
+    # Объемные индикаторы
+    df_features['Volume_ROC'] = talib.ROC(df['Volume'], timeperiod=1)
+    df_features['OBV'] = talib.OBV(df['Close'], df['Volume'])
+    df_features['Volume_SMA_20'] = talib.SMA(df['Volume'], timeperiod=20)
+    df_features['Volume_Ratio'] = df['Volume'] / df_features['Volume_SMA_20']
+    
+    # Momentum индикаторы - уменьшаем количество для снижения мультиколлинеарности
+    df_features['MOM_14'] = talib.MOM(df['Close'], timeperiod=14)
+    df_features['ROC_14'] = talib.ROC(df['Close'], timeperiod=14)
+    
+    # Индикаторы тренда - выбираем только наиболее информативные
+    df_features['ADX'] = talib.ADX(df['High'], df['Low'], df['Close'], timeperiod=14)
+    df_features['AROON_UP'], df_features['AROON_DOWN'] = talib.AROON(df['High'], df['Low'], timeperiod=14)
+    
+    # Осцилляторы - ограничиваем количество
+    df_features['CCI'] = talib.CCI(df['High'], df['Low'], df['Close'], timeperiod=14)
+    df_features['MFI'] = talib.MFI(df['High'], df['Low'], df['Close'], df['Volume'], timeperiod=14)
+    df_features['STOCH_K'], df_features['STOCH_D'] = talib.STOCH(df['High'], df['Low'], df['Close'], 
+                                              fastk_period=5, slowk_period=3, slowd_period=3)
+    df_features['WILLR'] = talib.WILLR(df['High'], df['Low'], df['Close'], timeperiod=14)
+    
+    # Log-transformed features for volume
+    df_features['Log_Volume'] = np.log1p(df['Volume'])
+    
+    # Свечные характеристики
+    df_features['Candle_Size'] = df['High'] - df['Low']
+    df_features['Candle_Body'] = abs(df['Open'] - df['Close'])
+    df_features['Candle_Upper_Shadow'] = df['High'] - df[['Open', 'Close']].max(axis=1)
+    df_features['Candle_Lower_Shadow'] = df[['Open', 'Close']].min(axis=1) - df['Low']
+    df_features['Candle_Range_Ratio'] = df_features['Candle_Body'] / (df_features['Candle_Size'] + 1e-6)  # Избегаем деления на 0
+    df_features['Candle_Position'] = (df['Close'] - df['Low']) / (df['High'] - df['Low'] + 1e-6)
+    
+    # Добавление паттернов свечей (сокращенный список)
+    for pattern_name, pattern_func in candle_patterns.items():
+        df_features[pattern_name] = pattern_func(df['Open'], df['High'], df['Low'], df['Close'])
+    
+    # Aggression indicator (Показатель агрессивности)
+    df_features['Aggression'] = df_features['Daily_Return'] * df_features['Volume_Ratio']
+    
+    # Положение цены относительно диапазона
+    df_features['Price_Position'] = (df['Close'] - df['Low']) / (df['High'] - df['Low'] + 1e-6)
+    
+    # Временные фичи (безопасные - не содержат данных о будущем)
+    df.index = pd.to_datetime(df.index)
+    df_features['Hour'] = df.index.hour
+    df_features['Day_of_Week'] = df.index.dayofweek
+    df_features['Month'] = df.index.month
+    df_features['Day_of_Month'] = df.index.day
+    df_features['Is_Weekend'] = df_features['Day_of_Week'].apply(lambda x: 1 if x >= 5 else 0)
+    df_features['Is_Month_Start'] = df.index.is_month_start.astype(int)
+    df_features['Is_Month_End'] = df.index.is_month_end.astype(int)
+    
+    # Циклические фичи для времени (синус и косинус для учета цикличности)
+    df_features['Hour_sin'] = np.sin(2 * np.pi * df_features['Hour'] / 24)
+    df_features['Hour_cos'] = np.cos(2 * np.pi * df_features['Hour'] / 24)
+    df_features['Day_of_Week_sin'] = np.sin(2 * np.pi * df_features['Day_of_Week'] / 7)
+    df_features['Day_of_Week_cos'] = np.cos(2 * np.pi * df_features['Day_of_Week'] / 7)
+    df_features['Month_sin'] = np.sin(2 * np.pi * df_features['Month'] / 12)
+    df_features['Month_cos'] = np.cos(2 * np.pi * df_features['Month'] / 12)
+    df_features['Day_of_Month_sin'] = np.sin(2 * np.pi * df_features['Day_of_Month'] / 31)
+    df_features['Day_of_Month_cos'] = np.cos(2 * np.pi * df_features['Day_of_Month'] / 31)
+    
+    # Лаги для важных индикаторов - только лаги (прошлые данные), без опережения
+    for indicator in ['RSI', 'MACD', 'BB_Width', 'ATR_Percent', 'ADX']:
+        for lag in [1, 2, 3, 5]:
+            df_features[f'{indicator}_lag_{lag}'] = df_features[indicator].shift(lag)
+            
+    # Дельты (изменения) важных индикаторов
+    for indicator in ['RSI', 'MACD', 'ADX', 'CCI']:
+        df_features[f'{indicator}_delta'] = df_features[indicator].diff()
+    
+    # Целевая переменная - будущая доходность (отдельно от фичей)
+    # Сначала сохраняем фичи отдельно от целевых переменных
+    feature_columns = df_features.columns.tolist()
+    
+    # Добавляем целевые переменные
+    # Будущая доходность - это явно будущие данные, но это нормально для целевой переменной
+    df_features['Future_Return'] = df['Close'].pct_change(periods=1).shift(-1)
+    
+    # Целевые переменные с различными горизонтами для анализа
+    for horizon in [3, 6, 12, 24]:
+        df_features[f'Future_Return_{horizon}h'] = df['Close'].pct_change(periods=horizon).shift(-horizon)
+    
+    # Преобразуем метки в диапазон [0, 2] для классификации
+    # 0: Падение, 1: Стабильно, 2: Рост
+    df_features['Target'] = np.where(
+        df_features['Future_Return'] > CONFIG['threshold'], 2,
+        np.where(df_features['Future_Return'] < -CONFIG['threshold'], 0, 1))
+    
+    # Заполнение NaN значений для фичей (только прошлыми данными)
+    # Используем только forward fill для предотвращения утечки данных
+    # Обрабатываем только признаки, не трогая целевые переменные
+    df_features[feature_columns] = df_features[feature_columns].fillna(method='ffill')
+    
+    # Удаляем строки с NaN в признаках - это безопасно, т.к. мы не заполняем целевые переменные
+    df_features = df_features.dropna(subset=feature_columns)
+    
+    # Для оставшихся NaN в начале данных (где нет предыдущих значений) используем backfill
+    df_features[feature_columns] = df_features[feature_columns].fillna(method='bfill')
+    
+    # Удаление строк с NaN в целевых переменных
+    df_features = df_features.dropna(subset=['Target', 'Future_Return'])
+    
+    # Удаление ненужных временных столбцов
+    time_cols = ['Hour', 'Day_of_Week', 'Month', 'Day_of_Month']
+    df_features = df_features.drop(time_cols, axis=1, errors='ignore')
+    
+    # Удаление столбцов с Future_Return_*h, которые использовались только для анализа
+    future_return_cols = [col for col in df_features.columns if col.startswith('Future_Return_') and col != 'Future_Return']
+    df_features = df_features.drop(future_return_cols, axis=1, errors='ignore')
+    
+    logger.info(f"Предобработка данных завершена, получено {len(df_features)} строк и {len(df_features.columns)} столбцов")
+    return df_features
+
+def preprocess_data(df):
+    """Подготовка данных для модели с сохранением временного порядка и предотвращением утечки данных"""
+    logger.info("Начало подготовки данных для модели")
+    
+    # Обязательно проверяем и сортируем данные по времени
+    if not df.index.is_monotonic_increasing:
+        logger.warning("Данные не отсортированы по времени! Выполняем сортировку.")
+        df = df.sort_index()
+    
+    # Исключаем нецелевые столбцы и колонки с Future_ из масштабирования
+    non_feature_cols = ['Target', 'Future_Return']
+    # Добавляем все колонки, которые содержат 'Future_' в названии
+    future_cols = [col for col in df.columns if 'Future_' in col]
+    non_feature_cols.extend(future_cols)
+    # Также исключаем колонки с 'is_anomaly'
+    if 'is_anomaly' in df.columns:
+        non_feature_cols.append('is_anomaly')
+    
+    features = [col for col in df.columns if col not in non_feature_cols]
+    
+    # Дополнительно проверяем на пропуски в данных перед разделением
+    missing_values = df[features].isnull().sum()
+    if missing_values.sum() > 0:
+        logger.warning(f"Обнаружены пропуски в данных перед разделением: \n{missing_values[missing_values > 0]}")
+        # Заполняем пропуски только в признаках методом ffill (forward fill)
+        df[features] = df[features].fillna(method='ffill')
+        # Если всё еще есть пропуски (в начале временного ряда), заполняем их методом bfill
+        df[features] = df[features].fillna(method='bfill')
+    
+    # Корректное разделение данных по времени
+    # Используем временной индекс для строгого разделения
+    all_dates = df.index.sort_values()
+    split_idx = int(len(all_dates) * (1 - CONFIG['test_size']))
+    split_date = all_dates[split_idx]
+    
+    # Проверяем, что split_date имеет правильный тип (datetime)
+    if not isinstance(split_date, pd.Timestamp):
+        logger.warning(f"split_date имеет неправильный тип: {type(split_date)}. Пытаемся преобразовать.")
+        try:
+            split_date = pd.to_datetime(split_date)
+        except:
+            logger.error("Не удалось преобразовать split_date в datetime. Используем индексный метод разделения.")
+            # Альтернативный метод разделения по индексу
+            train_df = df.iloc[:split_idx]
+            test_df = df.iloc[split_idx:]
+            logger.info(f"Разделение по индексу: Train: {len(train_df)}, Test: {len(test_df)}")
+            
+    else:
+        # Стандартное разделение по дате
+        train_df = df[df.index < split_date]
+        test_df = df[df.index >= split_date]
+        logger.info(f"Разделение по дате: {split_date}, Train: {len(train_df)}, Test: {len(test_df)}")
+    
+    # Строгая проверка на утечку данных
+    # Убедимся, что все даты train находятся до всех дат test
+    min_test_date = test_df.index.min()
+    max_train_date = train_df.index.max()
+    
+    if min_test_date <= max_train_date:
+        logger.error(f"ОШИБКА: Обнаружено пересечение дат! max_train: {max_train_date}, min_test: {min_test_date}")
+        # Исправляем ситуацию - используем строгое разделение по индексу
+        train_df = df.iloc[:split_idx]
+        test_df = df.iloc[split_idx:]
+        logger.info(f"Исправлено разделение по индексу: Train: {len(train_df)}, Test: {len(test_df)}")
+    
+    # Выделяем целевые переменные
+    y_train = train_df['Target'].values
+    y_test = test_df['Target'].values
+    
+    # Загрузка или создание масштабировщика
+    scaler_path = os.path.join(CONFIG['data_dir'], 'feature_scaler.pkl')
+    
+    # Всегда обучаем скейлер заново на тренировочных данных, чтобы избежать утечки
+    logger.info("Создание нового масштабировщика на тренировочных данных")
+    scaler = RobustScaler()
+    scaler.fit(train_df[features])  # Обучаем только на тренировочных данных
+    joblib.dump(scaler, scaler_path)
+    
+    # Применяем масштабирование
+    train_scaled = scaler.transform(train_df[features])
+    test_scaled = scaler.transform(test_df[features])
+    
+    # Создание последовательностей для LSTM
+    X_train, y_train = create_sequences(train_scaled, y_train, CONFIG['seq_length'])
+    X_test, y_test = create_sequences(test_scaled, y_test, CONFIG['seq_length'])
+    
+    logger.info(f"Размеры данных: X_train: {X_train.shape}, X_test: {X_test.shape}")
+    
+    # Сохраняем тестовые даты для анализа
+    # Учитываем сдвиг из-за создания последовательностей
+    test_dates = test_df.index[CONFIG['seq_length']:]
+    if len(test_dates) > len(y_test):
+        test_dates = test_dates[:len(y_test)]
+    
+    # Проверка размерностей
+    if len(test_dates) != len(y_test):
+        logger.warning(f"Несоответствие длин: test_dates ({len(test_dates)}) и y_test ({len(y_test)})")
+        # Корректировка при необходимости
+        min_len = min(len(test_dates), len(y_test))
+        test_dates = test_dates[:min_len]
+        y_test = y_test[:min_len]
+        X_test = X_test[:min_len]
+    
+    return X_train, X_test, y_train, y_test, scaler, test_dates
+
+def create_sequences(scaled_data, target, seq_length):
+    """Создание последовательностей для временного ряда"""
+    X, y = [], []
+    for i in range(len(scaled_data) - seq_length):
+        X.append(scaled_data[i:(i + seq_length)])
+        y.append(target[i + seq_length])
+    
+    return np.array(X), np.array(y)
+
+def calculate_class_weights(y_train):
+    """Расчет весов классов для несбалансированных данных"""
+    class_weights = {}
+    classes = np.unique(y_train)
+    total = len(y_train)
+    
+    # Рассчитываем веса обратно пропорционально частоте класса
+    for c in classes:
+        class_count = np.sum(y_train == c)
+        weight = total / (len(classes) * class_count)
+        # Применим более мягкое масштабирование весов
+        weight = np.sqrt(weight)  # Использование корня для уменьшения слишком больших весов
+        class_weights[c] = weight
+    
+    logger.info(f"Рассчитаны веса классов: {class_weights}")
+    return class_weights
+
+def augment_time_series_data(X, y, n_samples=500):
+    """Аугментация временных рядов для улучшения обучения"""
+    logger.info(f"Начало аугментации данных, создание {n_samples} дополнительных образцов")
+    
+    X_augmented = []
+    y_augmented = []
+    
+    seq_length, n_features = X.shape[1], X.shape[2]
+    
+    for i in range(n_samples):
+        # Выбираем случайный образец
+        idx = np.random.randint(0, len(X))
+        sample_X = X[idx].copy()
+        sample_y = y[idx]
+        
+        # Выбираем метод аугментации
+        augmentation_method = np.random.choice([
+            'jitter', 'scaling', 'magnitude_warp', 'time_warp', 'window_slice'
+        ])
+        
+        if augmentation_method == 'jitter':
+            # Добавляем шум
+            noise_level = np.random.uniform(0.01, 0.05)
+            noise = np.random.normal(0, noise_level, size=sample_X.shape)
+            sample_X = sample_X + noise
+            
+        elif augmentation_method == 'scaling':
+            # Масштабирование (умножение на случайный коэффициент)
+            scaling_factor = np.random.uniform(0.8, 1.2)
+            sample_X = sample_X * scaling_factor
+            
+        elif augmentation_method == 'magnitude_warp':
+            # Деформация амплитуды (искажение вертикального масштаба)
+            for feat in range(n_features):
+                knot_points = np.random.choice(seq_length, size=5, replace=False)
+                knot_points.sort()
+                knot_values = np.random.uniform(0.8, 1.2, size=5)
+                x_points = np.arange(seq_length)
+                
+                # Интерполяция между точками излома
+                warping_path = np.interp(x_points, knot_points, knot_values)
+                sample_X[:, feat] = sample_X[:, feat] * warping_path
+                
+        elif augmentation_method == 'time_warp':
+            # Деформация времени (искажение горизонтального масштаба)
+            knot_points = np.random.choice(seq_length, size=5, replace=False)
+            knot_points.sort()
+            knot_values = np.linspace(0, seq_length-1, 5)
+            
+            # Добавляем случайное смещение к позициям (кроме начала и конца)
+            shifts = np.random.uniform(-5, 5, size=3)
+            knot_values[1:-1] += shifts
+            knot_values = np.clip(knot_values, 0, seq_length-1)
+            
+            # Создаем временную деформацию
+            x_points = np.arange(seq_length)
+            warping_indices = np.interp(x_points, knot_points, knot_values).astype(int)
+            warping_indices = np.clip(warping_indices, 0, seq_length-1)
+            
+            # Применяем деформацию ко всем признакам
+            temp_X = np.zeros_like(sample_X)
+            for i in range(seq_length):
+                temp_X[i] = sample_X[warping_indices[i]]
+            sample_X = temp_X
+            
+        elif augmentation_method == 'window_slice':
+            # Выборка случайного окна и растяжение на всю длину
+            window_size = np.random.randint(seq_length // 2, seq_length)
+            start = np.random.randint(0, seq_length - window_size)
+            window = sample_X[start:start+window_size]
+            
+            # Растягиваем окно до исходной длины
+            indices = np.linspace(0, window_size-1, seq_length).astype(int)
+            sample_X = window[indices]
+        
+        X_augmented.append(sample_X)
+        y_augmented.append(sample_y)
+    
+    # Объединяем исходные и аугментированные данные
+    X_combined = np.concatenate([X, np.array(X_augmented)], axis=0)
+    y_combined = np.concatenate([y, np.array(y_augmented)], axis=0)
+    
+    logger.info(f"Аугментация завершена. Новый размер данных: {X_combined.shape}")
+    
+    return X_combined, y_combined
+
+class RiskManager:
+    """Класс для управления рисками и размером позиции"""
+    
+    def __init__(self, account_balance=10000, max_risk_per_trade=0.02):
+        self.account_balance = account_balance
+        self.max_risk_per_trade = max_risk_per_trade
+        self.positions = {}  # Словарь открытых позиций {symbol: position_info}
+        self.trades_history = []  # История сделок
+        
+        # Статистика
+        self.total_trades = 0
+        self.winning_trades = 0
+        self.losing_trades = 0
+        self.win_rate = 0.0
+        self.avg_win = 0.0
+        self.avg_loss = 0.0
+        self.profit_factor = 0.0
+        self.max_drawdown = 0.0
+        self.current_drawdown = 0.0
+        self.peak_balance = account_balance
+        
+    def calculate_position_size(self, symbol, signal_strength, volatility, price, signal_direction):
+        """Расчёт оптимального размера позиции на основе волатильности и риска
+        
+        Args:
+            symbol: Символ торгуемого актива
+            signal_strength: Уверенность модели в сигнале (от 0 до 1)
+            volatility: Историческая волатильность актива (например, ATR)
+            price: Текущая цена актива
+            signal_direction: Направление сигнала (1 для Long, -1 для Short, 0 для закрытия)
+        
+        Returns:
+            Рекомендуемый размер позиции и параметры стоп-лосса/тейк-профита
+        """
+        # Максимальный риск на одну сделку в абсолютном выражении
+        max_risk_amount = self.account_balance * self.max_risk_per_trade
+        
+        # Адаптивный риск на основе волатильности рынка
+        volatility_factor = 1.0
+        if volatility > 0:
+            # Уменьшаем риск при высокой волатильности
+            volatility_percentile = volatility / price  # Относительная волатильность
+            if volatility_percentile > 0.03:  # Если волатильность > 3%
+                volatility_factor = 0.7
+            elif volatility_percentile > 0.02:  # Если волатильность > 2%
+                volatility_factor = 0.85
+        
+        adjusted_risk = max_risk_amount * volatility_factor
+        
+        # Расчет стоп-лосса на основе волатильности (ATR)
+        # Используем 2*ATR как минимальное расстояние до стоп-лосса
+        stop_loss_distance = max(2 * volatility, price * 0.005)  # Минимум 0.5% от цены
+        
+        # Расчет тейк-профита с соотношением риск/прибыль 1:2
+        take_profit_distance = stop_loss_distance * 2
+        
+        # Расчет уровней стоп-лосса и тейк-профита
+        if signal_direction > 0:  # Long
+            stop_loss_level = price - stop_loss_distance
+            take_profit_level = price + take_profit_distance
+        elif signal_direction < 0:  # Short
+            stop_loss_level = price + stop_loss_distance
+            take_profit_level = price - take_profit_distance
+        else:
+            stop_loss_level = 0
+            take_profit_level = 0
+        
+        # Формула: размер позиции = максимальный риск / расстояние до стоп-лосса
+        if stop_loss_distance > 0:
+            position_size = adjusted_risk / stop_loss_distance
+        else:
+            position_size = 0
+        
+        # Корректировка размера позиции на основе уверенности модели и направления
+        adjusted_position_size = position_size * signal_strength
+        
+        # Проверка на максимальный размер позиции (не более 20% от баланса)
+        max_position_value = self.account_balance * 0.2
+        if adjusted_position_size * price > max_position_value:
+            adjusted_position_size = max_position_value / price
+        
+        # Проверка на открытые позиции для диверсификации
+        open_positions_count = len(self.positions)
+        if open_positions_count > 0:
+            # Уменьшаем размер новой позиции при большом количестве открытых позиций
+            adjusted_position_size = adjusted_position_size * (1.0 - 0.1 * open_positions_count)
+        
+        position_info = {
+            'symbol': symbol,
+            'position_size': adjusted_position_size,
+            'entry_price': price,
+            'stop_loss': stop_loss_level,
+            'take_profit': take_profit_level,
+            'risk_amount': adjusted_position_size * stop_loss_distance,
+            'expected_profit': adjusted_position_size * take_profit_distance,
+            'direction': signal_direction  # 1 для лонга, -1 для шорта
+        }
+        
+        return position_info
+    
+    def open_position(self, position_info):
+        """Открытие новой позиции"""
+        symbol = position_info['symbol']
+        
+        # Проверка на существующую позицию
+        if symbol in self.positions:
+            self.close_position(symbol, position_info['entry_price'], "Закрытие перед открытием новой позиции")
+        
+        # Сохраняем информацию о позиции
+        self.positions[symbol] = position_info
+        logger.info(f"Открыта позиция {symbol}: размер={position_info['position_size']:.4f}, "
+                  f"цена={position_info['entry_price']:.2f}, SL={position_info['stop_loss']:.2f}, "
+                  f"TP={position_info['take_profit']:.2f}")
+        
+        return True
+    
+    def update_position(self, symbol, current_price, high_price=None, low_price=None, current_volatility=None):
+        """Обновление позиции с трейлинг-стопом и корректной обработкой ценовых разрывов"""
+        if symbol not in self.positions:
+            return False
+        
+        position = self.positions[symbol]
+        direction = position['direction']
+        entry_price = position['entry_price']
+        original_stop_loss = position['stop_loss']
+        
+        # Если предоставлены High/Low, используем их для более точного определения срабатывания стопов
+        # Это важно для обработки ценовых разрывов (гэпов)
+        if high_price is None:
+            high_price = current_price
+        if low_price is None:
+            low_price = current_price
+        
+        # Расчет текущей прибыли/убытка
+        price_diff = current_price - entry_price if direction > 0 else entry_price - current_price
+        unrealized_pnl = position['position_size'] * price_diff
+        
+        # Обновление трейлинг-стопа для прибыльных позиций
+        if CONFIG['trailing_stop'] and unrealized_pnl > 0:
+            trailing_pct = CONFIG['trailing_stop_pct']
+            
+            if direction > 0:  # Long
+                # Для длинной позиции трейлинг-стоп основан на максимальной цене (High)
+                new_stop_loss = high_price * (1 - trailing_pct)
+                if new_stop_loss > original_stop_loss:
+                    self.positions[symbol]['stop_loss'] = new_stop_loss
+                    logger.info(f"Обновлен трейлинг-стоп для {symbol}: {new_stop_loss:.2f} (базовая цена: {high_price:.2f})")
+            else:  # Short
+                # Для короткой позиции трейлинг-стоп основан на минимальной цене (Low)
+                new_stop_loss = low_price * (1 + trailing_pct)
+                if new_stop_loss < original_stop_loss:
+                    self.positions[symbol]['stop_loss'] = new_stop_loss
+                    logger.info(f"Обновлен трейлинг-стоп для {symbol}: {new_stop_loss:.2f} (базовая цена: {low_price:.2f})")
+        
+        # Проверка на срабатывание стоп-лосса или тейк-профита с учетом High/Low
+        # для корректной обработки гэпов
+        if direction > 0:  # Long
+            # Для Long позиции стоп-лосс срабатывает, если Low <= stop_loss
+            if low_price <= position['stop_loss']:
+                # Рассчитываем реальную цену исполнения стопа (с учетом проскальзывания)
+                execution_price = min(position['stop_loss'], low_price) * (1 - 0.001)  # 0.1% проскальзывание
+                self.close_position(symbol, execution_price, "Сработал стоп-лосс")
+                return True
+            # Тейк-профит срабатывает, если High >= take_profit
+            elif high_price >= position['take_profit']:
+                # Рассчитываем реальную цену исполнения тейка (с учетом проскальзывания)
+                execution_price = max(position['take_profit'], high_price) * (1 - 0.001)  # 0.1% проскальзывание
+                self.close_position(symbol, execution_price, "Сработал тейк-профит")
+                return True
+        else:  # Short
+            # Для Short позиции стоп-лосс срабатывает, если High >= stop_loss
+            if high_price >= position['stop_loss']:
+                # Рассчитываем реальную цену исполнения стопа (с учетом проскальзывания)
+                execution_price = max(position['stop_loss'], high_price) * (1 + 0.001)  # 0.1% проскальзывание
+                self.close_position(symbol, execution_price, "Сработал стоп-лосс")
+                return True
+            # Тейк-профит срабатывает, если Low <= take_profit
+            elif low_price <= position['take_profit']:
+                # Рассчитываем реальную цену исполнения тейка (с учетом проскальзывания)
+                execution_price = min(position['take_profit'], low_price) * (1 + 0.001)  # 0.1% проскальзывание
+                self.close_position(symbol, execution_price, "Сработал тейк-профит")
+                return True
+        
+        return False
+    
+    def close_position(self, symbol, current_price, reason="Ручное закрытие"):
+        """Закрытие позиции"""
+        if symbol not in self.positions:
+            return False
+        
+        position = self.positions[symbol]
+        direction = position['direction']
+        entry_price = position['entry_price']
+        
+        # Расчет P&L
+        price_diff = current_price - entry_price if direction > 0 else entry_price - current_price
+        pnl = position['position_size'] * price_diff
+        
+        # Обновление баланса
+        self.account_balance += pnl
+        
+        # Обновление статистики
+        self.total_trades += 1
+        if pnl > 0:
+            self.winning_trades += 1
+            self.avg_win = ((self.avg_win * (self.winning_trades - 1)) + pnl) / self.winning_trades
+        else:
+            self.losing_trades += 1
+            self.avg_loss = ((self.avg_loss * (self.losing_trades - 1)) + abs(pnl)) / self.losing_trades
+        
+        if self.winning_trades > 0 and self.losing_trades > 0:
+            self.win_rate = self.winning_trades / self.total_trades
+            total_wins = self.winning_trades * self.avg_win
+            total_losses = self.losing_trades * self.avg_loss
+            self.profit_factor = total_wins / total_losses if total_losses > 0 else float('inf')
+        
+        # Обновление drawdown
+        if self.account_balance > self.peak_balance:
+            self.peak_balance = self.account_balance
+            self.current_drawdown = 0
+        else:
+            self.current_drawdown = (self.peak_balance - self.account_balance) / self.peak_balance
+            if self.current_drawdown > self.max_drawdown:
+                self.max_drawdown = self.current_drawdown
+        
+        # Запись в историю сделок
+        trade_info = {
+            'symbol': symbol,
+            'entry_price': entry_price,
+            'exit_price': current_price,
+            'position_size': position['position_size'],
+            'direction': "LONG" if direction > 0 else "SHORT",
+            'pnl': pnl,
+            'pnl_percent': pnl / (entry_price * position['position_size']) * 100,
+            'reason': reason,
+            'timestamp': datetime.now()
+        }
+        self.trades_history.append(trade_info)
+        
+        logger.info(f"Закрыта позиция {symbol}: вход={entry_price:.2f}, выход={current_price:.2f}, "
+                  f"P&L={pnl:.2f} ({trade_info['pnl_percent']:.2f}%), причина: {reason}")
+        
+        # Удаление позиции из списка открытых
+        del self.positions[symbol]
+        
+        return trade_info
+    
+    def get_trading_statistics(self):
+        """Получение статистики торговли"""
+        return {
+            'account_balance': self.account_balance,
+            'total_trades': self.total_trades,
+            'winning_trades': self.winning_trades,
+            'losing_trades': self.losing_trades,
+            'win_rate': self.win_rate,
+            'avg_win': self.avg_win,
+            'avg_loss': self.avg_loss,
+            'profit_factor': self.profit_factor,
+            'max_drawdown': self.max_drawdown,
+            'current_drawdown': self.current_drawdown,
+            'open_positions': len(self.positions),
+            'peak_balance': self.peak_balance
+        }
+    
+    def generate_trading_report(self):
+        """Генерация отчета о торговле"""
+        stats = self.get_trading_statistics()
+        
+        report = f"""
+        === Отчет о торговле ===
+        Текущий баланс: {stats['account_balance']:.2f}
+        Пиковый баланс: {stats['peak_balance']:.2f}
+        Всего сделок: {stats['total_trades']}
+        Выигрышные сделки: {stats['winning_trades']} ({stats['win_rate']*100:.2f}%)
+        Проигрышные сделки: {stats['losing_trades']}
+        Средняя прибыль: {stats['avg_win']:.2f}
+        Средний убыток: {stats['avg_loss']:.2f}
+        Profit Factor: {stats['profit_factor']:.2f}
+        Максимальная просадка: {stats['max_drawdown']*100:.2f}%
+        Текущая просадка: {stats['current_drawdown']*100:.2f}%
+        Открытые позиции: {stats['open_positions']}
+        """
+        
+        # Добавление информации об открытых позициях
+        if self.positions:
+            report += "\nОткрытые позиции:\n"
+            for symbol, position in self.positions.items():
+                report += f"  {symbol}: {position['position_size']:.4f} @ {position['entry_price']:.2f}, "
+                report += f"SL: {position['stop_loss']:.2f}, TP: {position['take_profit']:.2f}\n"
+        
+        # Добавление информации о последних сделках
+        if self.trades_history:
+            report += "\nПоследние 5 сделок:\n"
+            for trade in self.trades_history[-5:]:
+                report += f"  {trade['symbol']} ({trade['direction']}): "
+                report += f"вход {trade['entry_price']:.2f} -> выход {trade['exit_price']:.2f}, "
+                report += f"P&L: {trade['pnl']:.2f} ({trade['pnl_percent']:.2f}%)\n"
+        
+        return report
+
+def calculate_position_size(signal_strength, account_balance, volatility, risk_per_trade=0.02, price=None, 
+                            current_exposure=0.0, market_volatility_factor=1.0):
+    """Расчёт оптимального размера позиции на основе волатильности и риска
+    с учетом текущей рыночной ситуации и экспозиции портфеля
+    """
+    if price is None or price <= 0:
+        logger.warning("Некорректная цена для расчета позиции")
+        return {
+            'position_size': 0,
+            'stop_loss_pips': 0,
+            'risk_amount': 0,
+            'position_value': 0,
+            'valid': False
+        }
+    
+    if volatility <= 0:
+        logger.warning("Некорректная волатильность для расчета позиции")
+        return {
+            'position_size': 0,
+            'stop_loss_pips': 0,
+            'risk_amount': 0,
+            'position_value': 0,
+            'valid': False
+        }
+    
+    # Адаптивный риск в зависимости от рыночной волатильности
+    adjusted_risk_per_trade = risk_per_trade * market_volatility_factor
+    
+    # Ограничиваем максимальный риск
+    adjusted_risk_per_trade = min(adjusted_risk_per_trade, 0.03)  # Максимум 3% риска
+    
+    # Снижаем риск, если уже есть значительная экспозиция
+    if current_exposure > 0.3:  # Если уже используется 30% баланса
+        exposure_factor = max(0.5, 1.0 - current_exposure)  # Минимум 0.5
+        adjusted_risk_per_trade *= exposure_factor
+    
+    # Корректируем риск на основе силы сигнала (более уверенный сигнал позволяет больший риск)
+    signal_adjusted_risk = adjusted_risk_per_trade * (0.5 + 0.5 * signal_strength)
+    
+    # Максимальный риск на одну сделку в абсолютном выражении
+    max_risk_amount = account_balance * signal_adjusted_risk
+    
+    # Расчет размера позиции на основе волатильности (ATR)
+    # Используем ATR * множитель для стоп-лосса, более гибкий подход
+    atr_multiplier = 2.0  # Стандартный множитель
+    
+    # Корректируем множитель на основе волатильности (более высокая волатильность требует более широкого стопа)
+    volatility_ratio = volatility / price
+    if volatility_ratio > 0.03:  # Высокая волатильность
+        atr_multiplier = 3.0
+    elif volatility_ratio > 0.01:  # Средняя волатильность
+        atr_multiplier = 2.5
+    
+    stop_loss_distance = atr_multiplier * volatility
+    
+    # Проверка минимального расстояния до стоп-лосса (не менее 0.5% от цены)
+    min_stop_distance = price * 0.005
+    stop_loss_distance = max(stop_loss_distance, min_stop_distance)
+    
+    # Формула: размер позиции = максимальный риск / стоп-лосс
+    if stop_loss_distance > 0:
+        position_size = max_risk_amount / stop_loss_distance
+    else:
+        position_size = 0
+    
+    # Корректировка размера позиции на основе уверенности модели
+    adjusted_position_size = position_size * signal_strength
+    
+    # Расчет стоимости позиции
+    position_value = adjusted_position_size * price
+    
+    # Ограничиваем размер позиции максимальным процентом от баланса
+    max_position_value = account_balance * 0.2  # Максимум 20% от баланса
+    if position_value > max_position_value:
+        position_value = max_position_value
+        adjusted_position_size = position_value / price
+    
+    # Округляем размер позиции до 4 знаков после запятой (для криптовалют)
+    adjusted_position_size = round(adjusted_position_size, 4)
+    
+    # Расчет уровня стоп-лосса и тейк-профита
+    stop_loss_level = price - stop_loss_distance  # Для лонг-позиции
+    take_profit_distance = stop_loss_distance * 2  # Соотношение риск/прибыль 1:2
+    take_profit_level = price + take_profit_distance  # Для лонг-позиции
+    
+    # Рассчитываем реальный риск с округленным размером позиции
+    actual_risk_amount = adjusted_position_size * stop_loss_distance
+    actual_risk_percent = actual_risk_amount / account_balance * 100
+    
+    return {
+        'position_size': adjusted_position_size,
+        'stop_loss_pips': stop_loss_distance,
+        'risk_amount': actual_risk_amount,
+        'risk_percent': actual_risk_percent,
+        'position_value': position_value,
+        'stop_loss_level': stop_loss_level,
+        'take_profit_level': take_profit_level,
+        'valid': True
+    }
+
+def quantize_model(model, quantization_type='float16'):
+    """Квантование модели для ускорения инференса и уменьшения размера
+    
+    Args:
+        model: модель TensorFlow/Keras для квантования
+        quantization_type: тип квантования (float16, int8, или dynamic)
+    
+    Returns:
+        Квантованная модель
+    """
+    logger.info(f"Начало квантования модели до {quantization_type}")
+    
+    try:
+        if quantization_type == 'float16':
+            # Конвертация весов в float16 (половинная точность)
+            converter = tf.lite.TFLiteConverter.from_keras_model(model)
+            converter.optimizations = [tf.lite.Optimize.DEFAULT]
+            converter.target_spec.supported_types = [tf.float16]
+            tflite_model = converter.convert()
+            
+            # Сохранение квантованной модели
+            quantized_model_path = os.path.join(CONFIG['model_dir'], 'quantized_model_float16.tflite')
+            with open(quantized_model_path, 'wb') as f:
+                f.write(tflite_model)
+            
+            logger.info(f"Модель квантована до float16 и сохранена в {quantized_model_path}")
+            
+            # Загрузка квантованной модели
+            interpreter = tf.lite.Interpreter(model_content=tflite_model)
+            interpreter.allocate_tensors()
+            
+            return interpreter
+            
+        elif quantization_type == 'int8':
+            # Квантование до int8 требует репрезентативный датасет для калибровки
+            # Это более сложный процесс, требующий данных для калибровки
+            logger.warning("Квантование int8 не реализовано, возвращаем исходную модель")
+            return model
+            
+        elif quantization_type == 'dynamic':
+            # Динамическое квантование (конвертация весов в int8 во время инференса)
+            converter = tf.lite.TFLiteConverter.from_keras_model(model)
+            converter.optimizations = [tf.lite.Optimize.DEFAULT]
+            tflite_model = converter.convert()
+            
+            # Сохранение квантованной модели
+            quantized_model_path = os.path.join(CONFIG['model_dir'], 'quantized_model_dynamic.tflite')
+            with open(quantized_model_path, 'wb') as f:
+                f.write(tflite_model)
+            
+            logger.info(f"Модель динамически квантована и сохранена в {quantized_model_path}")
+            
+            # Загрузка квантованной модели
+            interpreter = tf.lite.Interpreter(model_content=tflite_model)
+            interpreter.allocate_tensors()
+            
+            return interpreter
+            
+        else:
+            logger.warning(f"Неизвестный тип квантования: {quantization_type}, возвращаем исходную модель")
+            return model
+            
+    except Exception as e:
+        logger.error(f"Ошибка при квантовании модели: {e}")
+        logger.error(traceback.format_exc())
+        return model
+
+def calculate_trading_metrics(y_true, y_pred, test_dates=None, y_proba=None, close_prices=None):
+    """Расчет расширенных торговых метрик и финансовых показателей с реалистичным бэктестингом,
+    включая комиссии, проскальзывание и задержки исполнения"""
+    # Предположим, что:
+    # 0 - продажа, 1 - держать, 2 - покупка
+    
+    # Общая точность и F1
+    accuracy = accuracy_score(y_true, y_pred)
+    f1 = f1_score(y_true, y_pred, average='weighted')
+    
+    # Точность торговых сигналов (только когда модель предсказывает действие)
+    trading_signals = (y_pred == 0) | (y_pred == 2)
+    if np.sum(trading_signals) > 0:
+        correct_trades = np.sum(((y_true == 0) & (y_pred == 0)) | 
+                               ((y_true == 2) & (y_pred == 2)))
+        signal_accuracy = correct_trades / np.sum(trading_signals)
+    else:
+        signal_accuracy = 0
+    
+    # Количество сигналов
+    buy_signals = np.sum(y_pred == 2)
+    sell_signals = np.sum(y_pred == 0)
+    hold_signals = np.sum(y_pred == 1)
+    total_signals = buy_signals + sell_signals
+    
+    # Расчет ROC AUC для каждого класса
+    roc_auc_scores = {}
+    if y_proba is not None:
+        for i in range(3):  # 3 класса
+            y_true_bin = (y_true == i).astype(int)
+            if np.sum(y_true_bin) > 0 and np.sum(y_true_bin) < len(y_true_bin):
+                try:
+                    roc_auc_scores[f'class_{i}'] = roc_auc_score(y_true_bin, y_proba[:, i])
+                except ValueError as e:
+                    logger.warning(f"Ошибка при расчете ROC AUC для класса {i}: {e}")
+    
+    # Расчет финансовых метрик, если предоставлены цены закрытия
+    financial_metrics = {}
+    if close_prices is not None and len(close_prices) >= len(y_pred):
+        # Обрезаем массив цен, если он длиннее предсказаний
+        close_prices = close_prices[:len(y_pred)]
+        
+        # Симуляция торговли с учетом комиссий, проскальзывания и задержки исполнения
+        commission_rate = 0.002  # 0.2% комиссия на сделку (более реалистичная для криптобирж)
+        slippage_pct = 0.002     # 0.2% проскальзывание (более реалистичная оценка)
+        execution_delay = 1      # Задержка исполнения в 1 бар (для часовых данных = 1 час)
+        
+        initial_balance = 10000  # Начальный баланс в USD
+        balance = initial_balance
+        position = 0             # 0: нет позиции, 1: длинная, -1: короткая
+        position_size = 0        # Размер позиции в единицах актива
+        entry_price = 0          # Цена входа с учетом комиссий и проскальзывания
+        
+        trades = []              # История сделок
+        daily_returns = []       # Ежедневные доходности
+        equity_curve = [initial_balance]  # Кривая капитала
+        
+        # Для расчета просадки
+        peak_balance = initial_balance
+        current_drawdown = 0
+        max_drawdown = 0
+        
+        # Для более детального анализа
+        trade_details = []       # Подробная информация о каждой сделке
+        balance_history = [initial_balance]  # История баланса
+        position_history = [0]   # История позиций
+        
+        # Лимиты риска
+        max_risk_per_trade = 0.02  # Максимальный риск на сделку 2%
+        
+        for i in range(1, len(close_prices)):
+            current_price = close_prices[i]
+            prev_price = close_prices[i-1]
+            
+            # Определяем сигнал на основе предсказания
+            signal = 0  # 0: ничего не делать, 1: покупать, -1: продавать
+            if y_pred[i] == 2:  # Сигнал на покупку
+                signal = 1
+            elif y_pred[i] == 0:  # Сигнал на продажу
+                signal = -1
+            
+            # Уверенность сигнала (если доступны вероятности)
+            signal_confidence = 0.7  # По умолчанию 0.7
+            if y_proba is not None:
+                if signal == 1:
+                    signal_confidence = y_proba[i, 2]  # Вероятность класса "покупка"
+                elif signal == -1:
+                    signal_confidence = y_proba[i, 0]  # Вероятность класса "продажа"
+            
+            # Расчет волатильности для стоп-лоссов (простая оценка)
+            if i >= 20:
+                volatility = np.std(np.diff(close_prices[i-20:i])) * current_price
+            else:
+                volatility = current_price * 0.01  # 1% от цены
+            
+            # Обработка сигнала с учетом текущей позиции и задержки исполнения
+            # Сигналы обрабатываются с задержкой для реалистичного бэктестинга
+            # Для этого храним сигналы в очереди и обрабатываем их с задержкой
+            
+            # Проверяем, есть ли отложенные сигналы для исполнения
+            if i >= execution_delay:
+                # Получаем сигнал, который был execution_delay баров назад
+                delayed_idx = i - execution_delay
+                delayed_signal = 0
+                if delayed_idx < len(y_pred):
+                    delayed_signal = 0  # По умолчанию - держать
+                    if y_pred[delayed_idx] == 0:  # Сигнал на продажу
+                        delayed_signal = -1
+                    elif y_pred[delayed_idx] == 2:  # Сигнал на покупку
+                        delayed_signal = 1
+                
+                # Получаем уверенность с задержкой
+                delayed_confidence = 0.7  # По умолчанию
+                if y_proba is not None and delayed_idx < len(y_proba):
+                    if delayed_signal == 1:
+                        delayed_confidence = y_proba[delayed_idx, 2]  # Класс "покупка"
+                    elif delayed_signal == -1:
+                        delayed_confidence = y_proba[delayed_idx, 0]  # Класс "продажа"
+                
+                # Обработка отложенного сигнала
+                if position == 0 and delayed_signal != 0:  # Нет позиции и есть сигнал на вход
+                    # Рассчитываем уровень стоп-лосса и размер позиции
+                    stop_loss_distance = 2 * volatility
+                    risk_amount = balance * max_risk_per_trade
+                    
+                    if stop_loss_distance > 0:
+                        # Размер позиции с учетом риска и стоп-лосса
+                        raw_position_size = risk_amount / stop_loss_distance
+                        # Корректируем на основе уверенности сигнала
+                        position_size = raw_position_size * delayed_confidence
+                        
+                        # Ограничиваем максимальный размер позиции 20% от баланса
+                        max_position_value = balance * 0.2
+                        if position_size * current_price > max_position_value:
+                            position_size = max_position_value / current_price
+                        
+                        # Учитываем комиссию и проскальзывание при входе
+                        # Более реалистичное проскальзывание: для Buy выше, для Sell ниже
+                        effective_price = current_price * (1 + delayed_signal * slippage_pct)
+                        commission = position_size * effective_price * commission_rate
+                        
+                        # Обновляем баланс и позицию
+                        balance -= commission
+                        position = delayed_signal
+                        entry_price = effective_price
+                        
+                        # Записываем информацию о сделке
+                        trade_info = {
+                            'entry_date': test_dates[i] if test_dates is not None else i,
+                            'entry_price': effective_price,
+                            'position_size': position_size,
+                            'direction': 'LONG' if delayed_signal == 1 else 'SHORT',
+                            'confidence': delayed_confidence,
+                            'stop_loss': effective_price - delayed_signal * stop_loss_distance,
+                            'take_profit': effective_price + delayed_signal * stop_loss_distance * 2,  # RR = 1:2
+                            'commission_paid': commission,
+                            'signal_date': test_dates[delayed_idx] if test_dates is not None else delayed_idx,
+                            'execution_delay': execution_delay
+                        }
+                        trade_details.append(trade_info)
+                        
+                        logger.debug(f"Открыта {trade_info['direction']} позиция: цена {effective_price:.2f}, "
+                                    f"размер {position_size:.4f}, баланс {balance:.2f}, "
+                                    f"задержка исполнения: {execution_delay} баров")
+            
+            elif position != 0 and (delayed_signal == -position or i == len(close_prices) - 1):
+                # Есть позиция и сигнал на выход или последняя свеча
+                # Учитываем комиссию и проскальзывание при выходе
+                # Для более реалистичного проскальзывания при закрытии:
+                # - При закрытии Long (sell): цена ниже на slippage_pct
+                # - При закрытии Short (buy): цена выше на slippage_pct
+                effective_price = current_price * (1 - position * slippage_pct)
+                commission = position_size * effective_price * commission_rate
+                
+                # Рассчитываем P&L
+                if position == 1:  # Long
+                    pnl = position_size * (effective_price - entry_price)
+                else:  # Short
+                    pnl = position_size * (entry_price - effective_price)
+                
+                # Учитываем комиссию
+                pnl -= commission
+                
+                # Обновляем баланс
+                balance += pnl
+                
+                # Обновляем статистику просадки
+                if balance > peak_balance:
+                    peak_balance = balance
+                else:
+                    current_drawdown = (peak_balance - balance) / peak_balance
+                    max_drawdown = max(max_drawdown, current_drawdown)
+                
+                # Записываем информацию о завершенной сделке
+                trade_info = trade_details[-1]  # Получаем информацию о входе
+                trade_info.update({
+                    'exit_date': test_dates[i] if test_dates is not None else i,
+                    'exit_price': effective_price,
+                    'pnl': pnl,
+                    'pnl_percent': pnl / (entry_price * position_size) * 100,
+                    'commission_total': trade_info['commission_paid'] + commission,
+                    'duration': i - (trade_info['entry_date'] if isinstance(trade_info['entry_date'], int) else i - 5),
+                    'exit_reason': 'Signal' if signal == -position else 'End of period'
+                })
+                
+                # Добавляем результат сделки в историю
+                trades.append(pnl / (entry_price * position_size))  # % доходности
+                
+                logger.debug(f"Закрыта {trade_info['direction']} позиция: "
+                            f"вход {entry_price:.2f} -> выход {effective_price:.2f}, "
+                            f"P&L: {pnl:.2f} ({trade_info['pnl_percent']:.2f}%)")
+                
+                # Сбрасываем позицию
+                position = 0
+                position_size = 0
+            
+            # Ежедневное обновление доходности и капитала
+            daily_return = 0
+            if position != 0:
+                # Для открытой позиции считаем нереализованную доходность
+                if position == 1:  # Long
+                    daily_return = position_size * (current_price - prev_price) / balance
+                else:  # Short
+                    daily_return = position_size * (prev_price - current_price) / balance
+            
+            daily_returns.append(daily_return)
+            equity_curve.append(balance * (1 + daily_return))
+            balance_history.append(balance)
+            position_history.append(position)
+        
+        # Если остались открытые сделки, закрываем их на последней цене
+        if position != 0:
+            logger.debug("Закрываем оставшуюся позицию в конце периода")
+            
+            effective_price = close_prices[-1] * (1 - position * slippage_pct)
+            commission = position_size * effective_price * commission_rate
+            
+            if position == 1:  # Long
+                pnl = position_size * (effective_price - entry_price)
+            else:  # Short
+                pnl = position_size * (entry_price - effective_price)
+            
+            pnl -= commission
+            balance += pnl
+            
+            # Обновляем статистику
+            trade_info = trade_details[-1]
+            trade_info.update({
+                'exit_date': test_dates[-1] if test_dates is not None else len(close_prices) - 1,
+                'exit_price': effective_price,
+                'pnl': pnl,
+                'pnl_percent': pnl / (entry_price * position_size) * 100,
+                'commission_total': trade_info['commission_paid'] + commission,
+                'duration': len(close_prices) - 1 - (trade_info['entry_date'] if isinstance(trade_info['entry_date'], int) else len(close_prices) - 6),
+                'exit_reason': 'End of backtest'
+            })
+            
+            trades.append(pnl / (entry_price * position_size))
+        
+        # Рассчитываем финансовые метрики
+        if trades:
+            win_trades = [t for t in trades if t > 0]
+            loss_trades = [t for t in trades if t < 0]
+            
+            financial_metrics['total_trades'] = len(trades)
+            financial_metrics['win_trades'] = len(win_trades)
+            financial_metrics['loss_trades'] = len(loss_trades)
+            financial_metrics['win_rate'] = len(win_trades) / len(trades) if trades else 0
+            financial_metrics['avg_win'] = np.mean(win_trades) if win_trades else 0
+            financial_metrics['avg_loss'] = np.mean(loss_trades) if loss_trades else 0
+            financial_metrics['largest_win'] = max(win_trades) if win_trades else 0
+            financial_metrics['largest_loss'] = min(loss_trades) if loss_trades else 0
+            
+            # Соотношение выигрыш/проигрыш
+            if loss_trades and win_trades:
+                financial_metrics['win_loss_ratio'] = abs(financial_metrics['avg_win'] / financial_metrics['avg_loss'])
+            else:
+                financial_metrics['win_loss_ratio'] = float('inf') if win_trades else 0
+            
+            # Profit factor = сумма выигрышей / сумма проигрышей
+            if sum(loss_trades) != 0:
+                financial_metrics['profit_factor'] = abs(sum(win_trades) / sum(loss_trades))
+            else:
+                financial_metrics['profit_factor'] = float('inf') if win_trades else 0
+            
+            # Итоговое изменение капитала
+            financial_metrics['final_balance'] = balance
+            financial_metrics['net_profit'] = balance - initial_balance
+            financial_metrics['return_pct'] = (balance / initial_balance - 1) * 100
+            
+            # Максимальная просадка
+            financial_metrics['max_drawdown'] = max_drawdown
+            
+            # Рассчитываем Sharpe Ratio (аннуализированный)
+            if daily_returns:
+                returns_mean = np.mean(daily_returns)
+                returns_std = np.std(daily_returns)
+                if returns_std > 0:
+                    # Для часовых данных умножаем на sqrt(24*365)
+                    annualization_factor = np.sqrt(24 * 365)  # Для часовых данных
+                    sharpe_ratio = returns_mean / returns_std * annualization_factor
+                    financial_metrics['sharpe_ratio'] = sharpe_ratio
+                    
+                    # Рассчитываем Sortino Ratio (только для отрицательных возвратов)
+                    neg_returns = [r for r in daily_returns if r < 0]
+                    if neg_returns:
+                        downside_std = np.std(neg_returns)
+                        if downside_std > 0:
+                            sortino_ratio = returns_mean / downside_std * annualization_factor
+                            financial_metrics['sortino_ratio'] = sortino_ratio
+                    
+                    # Рассчитываем Calmar Ratio (отношение годовой доходности к максимальной просадке)
+                    if max_drawdown > 0:
+                        days_count = len(daily_returns)
+                        annualized_return = ((1 + returns_mean) ** (365 * 24 / days_count) - 1)
+                        calmar_ratio = annualized_return / max_drawdown
+                        financial_metrics['calmar_ratio'] = calmar_ratio
+            
+            # Сохраняем историю сделок для дальнейшего анализа
+            if test_dates is not None:
+                trade_history_df = pd.DataFrame(trade_details)
+                trade_history_df.to_csv(os.path.join(CONFIG['data_dir'], 'backtest_trades.csv'))
+                
+                # Сохраняем кривую капитала
+                equity_curve_df = pd.DataFrame({
+                    'Date': [test_dates[0]] + [test_dates[min(i, len(test_dates)-1)] for i in range(1, len(equity_curve))],
+                    'Equity': equity_curve,
+                    'Balance': [initial_balance] + balance_history,
+                    'Position': [0] + position_history
+                })
+                equity_curve_df.to_csv(os.path.join(CONFIG['data_dir'], 'backtest_equity.csv'))
+                
+                # Визуализация кривой капитала
+                plt.figure(figsize=(14, 7))
+                plt.plot(equity_curve_df['Date'], equity_curve_df['Equity'], label='Капитал с учетом открытых позиций')
+                plt.plot(equity_curve_df['Date'], equity_curve_df['Balance'], label='Баланс (только закрытые сделки)', linestyle='--')
+                plt.title('Кривая капитала')
+                plt.xlabel('Дата')
+                plt.ylabel('Капитал')
+                plt.legend()
+                plt.grid(True)
+                plt.savefig(os.path.join(CONFIG['data_dir'], 'backtest_equity_curve.png'))
+                plt.close()
+    
+    metrics = {
+        'accuracy': accuracy,
+        'f1_score': f1,
+        'signal_accuracy': signal_accuracy,
+        'buy_signals': buy_signals,
+        'sell_signals': sell_signals,
+        'hold_signals': hold_signals,
+        'total_signals': total_signals,
+        'roc_auc_scores': roc_auc_scores,
+        'financial_metrics': financial_metrics
+    }
+    
+    logger.info(f"Торговые метрики: Accuracy: {accuracy:.4f}, F1: {f1:.4f}, Signal Accuracy: {signal_accuracy:.4f}")
+    logger.info(f"Сигналы: Покупка: {buy_signals}, Продажа: {sell_signals}, Держать: {hold_signals}, Всего: {total_signals}")
+    
+    if financial_metrics:
+        logger.info(f"Финансовые метрики: Сделок: {financial_metrics.get('total_trades', 0)}, " 
+                   f"Win Rate: {financial_metrics.get('win_rate', 0):.2f}, "
+                   f"Profit Factor: {financial_metrics.get('profit_factor', 0):.2f}, "
+                   f"Доходность: {financial_metrics.get('return_pct', 0):.2f}%, "
+                   f"Max Drawdown: {financial_metrics.get('max_drawdown', 0):.2f}")
+    
+    return metrics
+
+def run_monte_carlo_simulation(model, X_test, y_test, close_prices, n_simulations=1000):
+    """Проведение Монте-Карло симуляций для оценки устойчивости модели"""
+    logger.info(f"Начало Монте-Карло симуляций ({n_simulations} итераций)")
+    
+    results = []
+    
+    # Базовое предсказание
+    y_pred_proba = model.predict(X_test)
+    y_pred = np.argmax(y_pred_proba, axis=1)
+    
+    for sim in range(n_simulations):
+        # Добавляем случайный шум к предсказаниям вероятностей
+        noise_level = np.random.uniform(0.05, 0.15)  # Уровень шума варьируется от 5% до 15%
+        noisy_proba = y_pred_proba + np.random.normal(0, noise_level, y_pred_proba.shape)
+        
+        # Нормализуем, чтобы сумма вероятностей оставалась равной 1
+        noisy_proba = np.maximum(0, noisy_proba)  # Обрезаем отрицательные значения
+        row_sums = noisy_proba.sum(axis=1)
+        noisy_proba = noisy_proba / row_sums[:, np.newaxis]
+        
+        # Получаем классы с наибольшей вероятностью
+        noisy_pred = np.argmax(noisy_proba, axis=1)
+        
+        # Вычисляем метрики на основе зашумленных предсказаний
+        metrics = calculate_trading_metrics(y_test, noisy_pred, None, noisy_proba, close_prices)
+        
+        # Сохраняем ключевые метрики
+        sim_result = {
+            'accuracy': metrics['accuracy'],
+            'f1_score': metrics['f1_score']
+        }
+        
+        # Добавляем финансовые метрики, если они есть
+        if 'financial_metrics' in metrics and metrics['financial_metrics']:
+            for key, value in metrics['financial_metrics'].items():
+                sim_result[f'fin_{key}'] = value
+        
+        results.append(sim_result)
+    
+    # Преобразуем результаты в DataFrame
+    results_df = pd.DataFrame(results)
+    
+    # Статистика по результатам
+    stats = {
+        'mean': results_df.mean().to_dict(),
+        'std': results_df.std().to_dict(),
+        'median': results_df.median().to_dict(),
+        'min': results_df.min().to_dict(),
+        'max': results_df.max().to_dict(),
+        'q25': results_df.quantile(0.25).to_dict(),
+        'q75': results_df.quantile(0.75).to_dict()
+    }
+    
+    # Визуализация результатов Монте-Карло
+    plt.figure(figsize=(15, 10))
+    for i, col in enumerate(results_df.columns):
+        plt.subplot(2, (len(results_df.columns) + 1) // 2, i + 1)
+        sns.histplot(results_df[col], kde=True)
+        plt.title(f'Распределение {col}')
+        plt.axvline(stats['mean'][col], color='r', linestyle='--', label='Mean')
+        plt.axvline(stats['median'][col], color='g', linestyle='-', label='Median')
+        plt.legend()
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'monte_carlo_results.png'))
+    plt.close()
+    
+    # Сохраняем результаты в CSV
+    results_df.to_csv(os.path.join(CONFIG['data_dir'], 'monte_carlo_simulations.csv'))
+    
+    logger.info(f"Монте-Карло симуляции завершены. Средняя точность: {stats['mean']['accuracy']:.4f} ± {stats['std']['accuracy']:.4f}")
+    if 'fin_sharpe_ratio' in stats['mean']:
+        logger.info(f"Средний Sharpe Ratio: {stats['mean']['fin_sharpe_ratio']:.4f} ± {stats['std']['fin_sharpe_ratio']:.4f}")
+    
+    return stats
+
+def detect_data_drift(X_train, X_test, threshold=0.05):
+    """Обнаружение смещения данных (data drift) между тренировочным и тестовым набором"""
+    logger.info("Анализ смещения данных (data drift)")
+    
+    # Преобразуем 3D данные (для LSTM) в 2D
+    if len(X_train.shape) == 3:
+        X_train_2d = X_train.reshape(X_train.shape[0], -1)
+        X_test_2d = X_test.reshape(X_test.shape[0], -1)
+    else:
+        X_train_2d = X_train
+        X_test_2d = X_test
+    
+    # Статистические тесты для каждого признака
+    drift_detected = False
+    drift_features = []
+    
+    # Ограничим количество признаков для анализа, чтобы не перегружать логи
+    n_features = min(X_train_2d.shape[1], 50)
+    
+    for i in range(n_features):
+        # Извлекаем значения признака
+        train_feature = X_train_2d[:, i]
+        test_feature = X_test_2d[:, i]
+        
+        # Используем непараметрический тест Колмогорова-Смирнова
+        # для проверки, взяты ли два распределения из одной генеральной совокупности
+        try:
+            from scipy import stats
+            ks_stat, p_value = stats.ks_2samp(train_feature, test_feature)
+            
+            # Если p-value меньше порога, распределения статистически различны
+            if p_value < threshold:
+                drift_detected = True
+                drift_features.append((i, ks_stat, p_value))
+        except Exception as e:
+            logger.warning(f"Ошибка при анализе смещения для признака {i}: {e}")
+    
+    # Сортируем признаки по степени смещения (меньшее p-value = большее смещение)
+    drift_features.sort(key=lambda x: x[2])
+    
+    # Выводим информацию о смещении
+    if drift_detected:
+        logger.warning(f"Обнаружено смещение данных в {len(drift_features)} признаках из {n_features}!")
+        logger.warning(f"Топ-5 признаков с сильнейшим смещением:")
+        for i, (feature_idx, ks_stat, p_value) in enumerate(drift_features[:5]):
+            logger.warning(f"  {i+1}. Признак #{feature_idx}: KS статистика = {ks_stat:.4f}, p-value = {p_value:.6f}")
+    else:
+        logger.info("Значительного смещения данных не обнаружено.")
+    
+    return drift_detected, drift_features
+
+def evaluate_model(model, X_test, y_test, test_dates=None, close_prices=None, X_train=None):
+    """Всесторонняя оценка модели с визуализацией результатов, проверкой на смещение данных и 
+    дополнительными метриками"""
+    logger.info("Расширенная оценка модели")
+    start_time = time.time()
+    
+    # Проверка на смещение данных, если предоставлены тренировочные данные
+    if X_train is not None:
+        drift_detected, drift_features = detect_data_drift(X_train, X_test)
+        if drift_detected:
+            logger.warning("Обнаружено смещение данных! Модель может работать хуже на тестовых данных.")
+    
+    # Получаем вероятности и классы
+    y_pred_proba = model.predict(X_test)
+    y_pred = np.argmax(y_pred_proba, axis=1)
+    
+    # Торговые и финансовые метрики
+    metrics = calculate_trading_metrics(y_test, y_pred, test_dates, y_pred_proba, close_prices)
+    
+    # Отчет о классификации
+    report = classification_report(y_test, y_pred)
+    logger.info(f"\nОтчет о классификации:\n{report}")
+    
+    # Матрица ошибок
+    cm = confusion_matrix(y_test, y_pred)
+    plt.figure(figsize=(10, 8))
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm)
+    disp.plot(cmap=plt.cm.Blues)
+    plt.title('Матрица ошибок')
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'confusion_matrix.png'))
+    plt.close()
+    
+    # Кривая precision-recall для каждого класса
+    plt.figure(figsize=(12, 10))
+    for i in range(3):  # 3 класса
+        y_true_bin = (y_test == i).astype(int)
+        precision, recall, _ = precision_recall_curve(y_true_bin, y_pred_proba[:, i])
+        pr_auc = auc(recall, precision)
+        plt.plot(recall, precision, lw=2, label=f'Класс {i} (AUC = {pr_auc:.2f})')
+    
+    plt.xlabel('Recall')
+    plt.ylabel('Precision')
+    plt.title('Precision-Recall кривая')
+    plt.legend(loc="best")
+    plt.grid(True)
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'precision_recall_curve.png'))
+    plt.close()
+    
+    # ROC кривая для каждого класса
+    plt.figure(figsize=(12, 10))
+    for i in range(3):  # 3 класса
+        y_true_bin = (y_test == i).astype(int)
+        fpr, tpr, _ = roc_curve(y_true_bin, y_pred_proba[:, i])
+        roc_auc = auc(fpr, tpr)
+        plt.plot(fpr, tpr, lw=2, label=f'Класс {i} (AUC = {roc_auc:.2f})')
+    
+    plt.plot([0, 1], [0, 1], 'k--', lw=2)
+    plt.xlim([0.0, 1.0])
+    plt.ylim([0.0, 1.05])
+    plt.xlabel('False Positive Rate')
+    plt.ylabel('True Positive Rate')
+    plt.title('ROC кривая')
+    plt.legend(loc="lower right")
+    plt.grid(True)
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'roc_curve.png'))
+    plt.close()
+    
+    # Журналирование временных результатов
+    if test_dates is not None and len(test_dates) == len(y_pred):
+        results_df = pd.DataFrame({
+            'Date': test_dates,
+            'Actual': y_test,
+            'Predicted': y_pred,
+            'Prob_Down': y_pred_proba[:, 0],
+            'Prob_Neutral': y_pred_proba[:, 1],
+            'Prob_Up': y_pred_proba[:, 2]
+        })
+        results_df.to_csv(os.path.join(CONFIG['data_dir'], 'prediction_results.csv'))
+        
+        # Визуализация предсказаний с течением времени
+        plt.figure(figsize=(14, 7))
+        plt.plot(results_df['Date'], results_df['Actual'], 'b-', label='Actual', alpha=0.7)
+        plt.plot(results_df['Date'], results_df['Predicted'], 'r-', label='Predicted', alpha=0.7)
+        plt.title('Сравнение фактических и предсказанных классов')
+        plt.xlabel('Дата')
+        plt.ylabel('Класс')
+        plt.legend()
+        plt.grid(True)
+        plt.savefig(os.path.join(CONFIG['data_dir'], 'predictions_over_time.png'))
+        plt.close()
+        
+        # Визуализация вероятностей с течением времени
+        plt.figure(figsize=(14, 7))
+        plt.plot(results_df['Date'], results_df['Prob_Down'], 'r-', label='Вероятность падения', alpha=0.7)
+        plt.plot(results_df['Date'], results_df['Prob_Neutral'], 'b-', label='Вероятность стабильности', alpha=0.7)
+        plt.plot(results_df['Date'], results_df['Prob_Up'], 'g-', label='Вероятность роста', alpha=0.7)
+        plt.title('Вероятности классов с течением времени')
+        plt.xlabel('Дата')
+        plt.ylabel('Вероятность')
+        plt.legend()
+        plt.grid(True)
+        plt.savefig(os.path.join(CONFIG['data_dir'], 'class_probabilities_over_time.png'))
+        plt.close()
+    
+    # Запись метрик в лог-файл
+    with open(os.path.join(CONFIG['data_dir'], 'model_metrics.txt'), 'a') as f:
+        f.write(f"===== {datetime.now()} =====\n")
+        f.write(f"Accuracy: {metrics['accuracy']:.4f}\n")
+        f.write(f"F1 Score: {metrics['f1_score']:.4f}\n")
+        f.write(f"Signal Accuracy: {metrics['signal_accuracy']:.4f}\n")
+        f.write(f"Buy Signals: {metrics['buy_signals']}\n")
+        f.write(f"Sell Signals: {metrics['sell_signals']}\n")
+        f.write(f"Hold Signals: {metrics['hold_signals']}\n")
+        f.write(f"Total Trading Signals: {metrics['total_signals']}\n")
+        for cls, roc_auc in metrics['roc_auc_scores'].items():
+            f.write(f"ROC AUC ({cls}): {roc_auc:.4f}\n")
+        f.write(f"Classification Report:\n{report}\n\n")
+    
+    logger.info(f"Оценка модели завершена за {time.time() - start_time:.2f} секунд")
+    return metrics
+
+def save_training_history(history):
+    """Сохранение графиков истории обучения"""
+    plt.figure(figsize=(15, 6))
+    
+    # График ошибки
+    plt.subplot(1, 2, 1)
+    plt.plot(history.history['loss'], label='Train Loss')
+    plt.plot(history.history['val_loss'], label='Validation Loss')
+    plt.title('Loss во время обучения')
+    plt.xlabel('Эпоха')
+    plt.ylabel('Loss')
+    plt.legend()
+    plt.grid(True)
+    
+    # График точности
+    plt.subplot(1, 2, 2)
+    plt.plot(history.history['accuracy'], label='Train Accuracy')
+    plt.plot(history.history['val_accuracy'], label='Validation Accuracy')
+    plt.title('Accuracy во время обучения')
+    plt.xlabel('Эпоха')
+    plt.ylabel('Accuracy')
+    plt.legend()
+    plt.grid(True)
+    
+    plt.tight_layout()
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'training_history.png'))
+    plt.close()
+    
+    # Сохраняем историю обучения в CSV для дальнейшего анализа
+    pd.DataFrame(history.history).to_csv(os.path.join(CONFIG['data_dir'], 'training_history.csv'))
+    
+    # Дополнительный анализ скорости обучения
+    if 'lr' in history.history:
+        plt.figure(figsize=(10, 6))
+        plt.plot(history.history['lr'])
+        plt.title('Динамика скорости обучения')
+        plt.xlabel('Эпоха')
+        plt.ylabel('Learning Rate')
+        plt.grid(True)
+        plt.savefig(os.path.join(CONFIG['data_dir'], 'learning_rate.png'))
+        plt.close()
+
+def implement_walk_forward_validation(X, y, model, window_size=None, test_dates=None):
+    """Walk-forward валидация для временных рядов"""
+    logger.info("Начало walk-forward валидации")
+    
+    if window_size is None:
+        window_size = max(len(X) // 5, 1)  # Разделяем на 5 блоков
+    
+    predictions = []
+    actual = []
+    dates = []
+    probabilities = []
+    
+    for i in range(0, len(X) - window_size, window_size // 2):  # Используем перекрытие в 50%
+        # Тренировочные данные до текущего окна
+        train_end = min(i + window_size, len(X))
+        X_train_wf = X[:train_end]
+        y_train_wf = y[:train_end]
+        
+        # Тестовые данные в следующем окне
+        test_end = min(train_end + window_size // 2, len(X))
+        X_test_wf = X[train_end:test_end]
+        y_test_wf = y[train_end:test_end]
+        
+        if len(X_test_wf) == 0:
+            logger.info(f"Пропуск итерации {i//window_size+1}: нет тестовых данных")
+            continue
+            
+        # Переобучаем модель на новых данных
+        logger.info(f"Walk-forward итерация {i//(window_size//2)+1}, "
+                   f"Тренировка на {len(X_train_wf)}, Тест на {len(X_test_wf)}")
+        
+        # Используем веса классов для дисбаланса
+        class_weights = calculate_class_weights(y_train_wf)
+        
+        # Обучение с минимальным количеством эпох
+        model.fit(X_train_wf, y_train_wf, 
+                 epochs=10, 
+                 batch_size=32, 
+                 verbose=0,
+                 class_weight=class_weights)
+        
+        # Предсказываем
+        y_pred_wf_proba = model.predict(X_test_wf, verbose=0)
+        y_pred_wf_class = np.argmax(y_pred_wf_proba, axis=1)
+        
+        predictions.extend(y_pred_wf_class)
+        actual.extend(y_test_wf)
+        probabilities.extend(y_pred_wf_proba)
+        
+        # Сохраняем даты если они доступны
+        if test_dates is not None:
+            slice_dates = test_dates[train_end:test_end]
+            dates.extend(slice_dates)
+    
+    # Оцениваем результаты walk-forward
+    if len(predictions) > 0:
+        probabilities = np.array(probabilities)
+        wf_accuracy = accuracy_score(actual, predictions)
+        wf_f1 = f1_score(actual, predictions, average='weighted')
+        
+        # Расчет ROC AUC для каждого класса
+        roc_auc_scores = {}
+        for i in range(3):  # 3 класса
+            y_true_bin = (np.array(actual) == i).astype(int)
+            if np.sum(y_true_bin) > 0 and np.sum(y_true_bin) < len(y_true_bin):
+                roc_auc_scores[f'class_{i}'] = roc_auc_score(y_true_bin, probabilities[:, i])
+        
+        logger.info(f"Walk-Forward: Accuracy={wf_accuracy:.4f}, F1={wf_f1:.4f}")
+        for cls, score in roc_auc_scores.items():
+            logger.info(f"Walk-Forward ROC AUC ({cls}): {score:.4f}")
+        
+        # Если есть даты, сохраняем результаты с датами
+        if dates and len(dates) == len(predictions):
+            wf_results = pd.DataFrame({
+                'Date': dates,
+                'Actual': actual,
+                'Predicted': predictions,
+                'Prob_Down': probabilities[:, 0],
+                'Prob_Neutral': probabilities[:, 1],
+                'Prob_Up': probabilities[:, 2]
+            })
+            wf_results.to_csv(os.path.join(CONFIG['data_dir'], 'walk_forward_results.csv'))
+            
+            # Визуализация walk-forward результатов
+            plt.figure(figsize=(14, 7))
+            plt.plot(wf_results['Date'], wf_results['Actual'], 'b-', label='Actual', alpha=0.7)
+            plt.plot(wf_results['Date'], wf_results['Predicted'], 'r-', label='Predicted', alpha=0.7)
+            plt.title('Walk-Forward Validation: Сравнение фактических и предсказанных классов')
+            plt.xlabel('Дата')
+            plt.ylabel('Класс')
+            plt.legend()
+            plt.grid(True)
+            plt.savefig(os.path.join(CONFIG['data_dir'], 'walk_forward_predictions.png'))
+            plt.close()
+    else:
+        wf_accuracy = 0
+        wf_f1 = 0
+        roc_auc_scores = {}
+        logger.warning("Walk-Forward: Нет предсказаний для оценки")
+    
+    return np.array(actual), np.array(predictions), wf_accuracy, wf_f1, roc_auc_scores
+
+def create_ensemble_model(input_shape, num_classes=3, num_models=5):
+    """Создание ансамбля моделей с разной архитектурой"""
+    logger.info(f"Создание ансамбля из {num_models} моделей")
+    
+    models = []
+    
+    for i in range(num_models):
+        if i % 3 == 0:
+            # Базовая LSTM модель
+            model = create_model(input_shape, num_classes)
+        elif i % 3 == 1:
+            # Гибридная модель
+            model = create_hybrid_model(input_shape, num_classes)
+        else:
+            # Вариация LSTM модели с другими параметрами
+            model = Sequential([
+                Bidirectional(LSTM(96, return_sequences=True, 
+                              kernel_regularizer=l1_l2(l1=0.00015, l2=0.00015))),
+                BatchNormalization(),
+                Dropout(0.35),
+                
+                Bidirectional(LSTM(48)),
+                BatchNormalization(),
+                Dropout(0.35),
+                
+                Dense(48, activation='relu', kernel_regularizer=l1_l2(l1=0.0001, l2=0.0001)),
+                BatchNormalization(),
+                Dropout(0.25),
+                
+                Dense(num_classes, activation='softmax')
+            ])
+            
+            optimizer = Adam(learning_rate=0.0008, clipnorm=1.0)
+            model.compile(
+                optimizer=optimizer,
+                loss='sparse_categorical_crossentropy',
+                metrics=['accuracy']
+            )
+        
+        models.append(model)
+        logger.info(f"Создана модель #{i+1} для ансамбля")
+    
+    return models
+
+def train_ensemble(models, X_train, y_train, X_test, y_test, callbacks):
+    """Обучение ансамбля моделей"""
+    logger.info("Начало обучения ансамбля моделей")
+    
+    histories = []
+    
+    for i, model in enumerate(models):
+        logger.info(f"Обучение модели #{i+1} из {len(models)}")
+        
+        # Используем веса классов для дисбаланса
+        class_weights = calculate_class_weights(y_train)
+        
+        # Устанавливаем разные seed для каждой модели
+        set_global_seed(42 + i)
+        
+        # Создаем уникальную директорию для логов TensorBoard
+        log_dir = os.path.join(CONFIG['data_dir'], f'logs/model_{i+1}_{int(time.time())}')
+        os.makedirs(log_dir, exist_ok=True)
+        
+        # Добавляем TensorBoard callback
+        model_callbacks = callbacks.copy()
+        model_callbacks.append(TensorBoard(log_dir=log_dir, histogram_freq=1))
+        
+        # Обучение модели
+        history = model.fit(
+            X_train, y_train,
+            validation_data=(X_test, y_test),
+            epochs=CONFIG['epochs'],
+            batch_size=CONFIG['batch_size'],
+            callbacks=model_callbacks,
+            class_weight=class_weights,
+            verbose=1
+        )
+        
+        histories.append(history)
+        
+        # Сохраняем модель
+        model_path = os.path.join(CONFIG['model_dir'], f'model_{i+1}.h5')
+        model.save(model_path)
+        logger.info(f"Модель #{i+1} сохранена в {model_path}")
+        
+        # Сохраняем историю обучения
+        save_training_history(history)
+    
+    return models, histories
+
+def ensemble_predict(models, X_test):
+    """Выполнение предсказаний с помощью ансамбля моделей"""
+    logger.info(f"Предсказание с помощью ансамбля из {len(models)} моделей")
+    
+    # Предсказания от каждой модели
+    all_proba = []
+    for i, model in enumerate(models):
+        y_pred_proba = model.predict(X_test, verbose=0)
+        all_proba.append(y_pred_proba)
+        
+    # Усреднение вероятностей
+    ensemble_proba = np.mean(all_proba, axis=0)
+    
+    # Получение класса с максимальной вероятностью
+    ensemble_pred = np.argmax(ensemble_proba, axis=1)
+    
+    return ensemble_pred, ensemble_proba
+
+def optimize_hyperparams(X_train, y_train, X_val, y_val, use_genetic=True):
+    """Улучшенная оптимизация гиперпараметров с использованием генетических алгоритмов 
+    и байесовской оптимизации с правильной временной кросс-валидацией"""
+    logger.info(f"Начало оптимизации гиперпараметров с {'генетическими алгоритмами' if use_genetic else 'байесовской оптимизацией'}")
+    
+    def model_cv(hyperparams):
+        """Целевая функция для оптимизации гиперпараметров с корректной временной кросс-валидацией"""
+        # Распаковка параметров
+        if isinstance(hyperparams, dict):
+            # Для байесовской оптимизации
+            lr = hyperparams['lr']
+            l1_reg = hyperparams['l1_reg']
+            l2_reg = hyperparams['l2_reg']
+            dropout_rate = hyperparams['dropout_rate']
+            units_lstm1 = int(hyperparams['units_lstm1'])
+            units_lstm2 = int(hyperparams['units_lstm2'])
+            batch_size = int(hyperparams['batch_size'])
+            use_attention = hyperparams.get('use_attention', False)
+        else:
+            # Для генетических алгоритмов
+            lr, l1_reg, l2_reg, dropout_rate, units_lstm1, units_lstm2, batch_size, use_attention = hyperparams
+            units_lstm1 = int(units_lstm1)
+            units_lstm2 = int(units_lstm2)
+            batch_size = int(batch_size)
+            use_attention = bool(use_attention > 0.5)  # Бинарный выбор для использования внимания
+        
+        # Выполняем правильную временную кросс-валидацию
+        # Используем TimeSeriesSplit для корректного разделения данных во времени
+        tscv = TimeSeriesSplit(n_splits=3)
+        fold_scores = []
+        
+        # В каждом фолде используем исторические данные для обучения
+        # и будущие данные для валидации - это правильный подход для временных рядов
+        for train_idx, val_idx in tscv.split(X_train):
+            # Правильное разделение данных
+            X_fold_train, X_fold_val = X_train[train_idx], X_train[val_idx]
+            y_fold_train, y_fold_val = y_train[train_idx], y_train[val_idx]
+            
+            # Проверка на пустые массивы
+            if len(X_fold_train) == 0 or len(X_fold_val) == 0:
+                continue
+                
+            # Создание модели с заданными гиперпараметрами
+            model = Sequential()
+            
+            # Первый слой LSTM
+            model.add(Bidirectional(LSTM(units_lstm1, return_sequences=True, 
+                                         kernel_regularizer=l1_l2(l1=l1_reg, l2=l2_reg),
+                                         recurrent_regularizer=l1_l2(l1=l1_reg, l2=l2_reg)),
+                                    input_shape=(X_fold_train.shape[1], X_fold_train.shape[2])))
+            model.add(BatchNormalization())
+            model.add(Dropout(dropout_rate))
+            
+            # Добавление опционального слоя внимания
+            if use_attention:
+                attention_layer = Attention()(model.layers[-3].output)
+                model = tf.keras.models.Model(inputs=model.input, outputs=attention_layer)
+                model.add(Flatten())
+            else:
+                # Второй слой LSTM 
+                model.add(Bidirectional(LSTM(units_lstm2, kernel_regularizer=l1_l2(l1=l1_reg, l2=l2_reg))))
+                model.add(BatchNormalization())
+                model.add(Dropout(dropout_rate))
+            
+            # Полносвязные слои
+            model.add(Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=l1_reg, l2=l2_reg)))
+            model.add(BatchNormalization())
+            model.add(Dropout(dropout_rate * 0.8))
+            
+            # Выходной слой
+            model.add(Dense(3, activation='softmax'))
+            
+            # Оптимизатор
+            optimizer = Adam(learning_rate=lr, clipnorm=1.0)
+            model.compile(
+                optimizer=optimizer,
+                loss='sparse_categorical_crossentropy',
+                metrics=['accuracy']
+            )
+            
+            # Ранняя остановка
+            early_stopping = EarlyStopping(
+                monitor='val_loss', 
+                patience=5,  # Меньше эпох для ускорения оптимизации
+                restore_best_weights=True
+            )
+            
+            # Обучение модели
+            class_weights = calculate_class_weights(y_fold_train)
+            try:
+                history = model.fit(
+                    X_fold_train, y_fold_train,
+                    validation_data=(X_fold_val, y_fold_val),
+                    epochs=20,  # Меньше эпох для ускорения оптимизации
+                    batch_size=batch_size,
+                    callbacks=[early_stopping],
+                    class_weight=class_weights,
+                    verbose=0
+                )
+                
+                # Оцениваем на валидационных данных
+                val_loss, val_accuracy = model.evaluate(X_fold_val, y_fold_val, verbose=0)
+                
+                # Для многокритериальной оптимизации используем f1-score
+                y_pred = model.predict(X_fold_val)
+                y_pred_classes = np.argmax(y_pred, axis=1)
+                f1 = f1_score(y_fold_val, y_pred_classes, average='weighted')
+                
+                # Комбинированная метрика с акцентом на f1-score для несбалансированных данных
+                combined_score = 0.7 * f1 + 0.3 * val_accuracy
+                fold_scores.append(combined_score)
+                
+            except Exception as e:
+                logger.warning(f"Ошибка при оценке фолда: {e}")
+                # Не добавляем оценку для этого фолда
+        
+        # Вычисляем среднюю оценку по всем фолдам
+        if len(fold_scores) > 0:
+            mean_score = np.mean(fold_scores)
+            logger.debug(f"Средняя оценка по {len(fold_scores)} фолдам: {mean_score:.4f}")
+            return mean_score
+        else:
+            logger.warning("Не удалось получить оценки ни для одного фолда")
+            return 0.0  # В случае ошибки возвращаем плохой результат
+    
+    if use_genetic:
+        # Генетические алгоритмы для оптимизации
+        import deap
+        from deap import base, creator, tools, algorithms
+        import random
+        
+        # Определение задачи оптимизации (максимизация)
+        creator.create("FitnessMax", base.Fitness, weights=(1.0,))
+        creator.create("Individual", list, fitness=creator.FitnessMax)
+        
+        # Инициализация toolbox
+        toolbox = base.Toolbox()
+        
+        # Определение генов
+        toolbox.register("attr_lr", random.uniform, 0.0001, 0.01)
+        toolbox.register("attr_l1", random.uniform, 0.00001, 0.001)
+        toolbox.register("attr_l2", random.uniform, 0.00001, 0.001)
+        toolbox.register("attr_dropout", random.uniform, 0.1, 0.5)
+        toolbox.register("attr_lstm1", random.randint, 64, 256)
+        toolbox.register("attr_lstm2", random.randint, 32, 128)
+        toolbox.register("attr_batch", random.choice, [32, 64, 128, 256])
+        toolbox.register("attr_attention", random.random)  # 0-1, будет преобразовано в булево
+        
+        # Структура индивида
+        toolbox.register("individual", tools.initCycle, creator.Individual,
+                         (toolbox.attr_lr, toolbox.attr_l1, toolbox.attr_l2, 
+                          toolbox.attr_dropout, toolbox.attr_lstm1, toolbox.attr_lstm2,
+                          toolbox.attr_batch, toolbox.attr_attention), n=1)
+        
+        # Генерация популяции
+        toolbox.register("population", tools.initRepeat, list, toolbox.individual)
+        
+        # Функция оценки
+        def evalModel(individual):
+            return (model_cv(individual),)
+        
+        toolbox.register("evaluate", evalModel)
+        
+        # Генетические операторы
+        toolbox.register("mate", tools.cxBlend, alpha=0.5)
+        toolbox.register("mutate", tools.mutGaussian, mu=0, sigma=[0.002, 0.0001, 0.0001, 0.05, 20, 10, 30, 0.3], indpb=0.2)
+        toolbox.register("select", tools.selTournament, tournsize=3)
+        
+        # Параметры алгоритма
+        population_size = 20
+        generations = 10
+        
+        # Инициализация популяции
+        pop = toolbox.population(n=population_size)
+        
+        # Статистика эволюции
+        stats = tools.Statistics(lambda ind: ind.fitness.values)
+        stats.register("avg", np.mean)
+        stats.register("min", np.min)
+        stats.register("max", np.max)
+        
+        # Запуск эволюции
+        logger.info(f"Запуск генетического алгоритма: популяция {population_size}, поколения {generations}")
+        pop, logbook = algorithms.eaSimple(pop, toolbox, cxpb=0.7, mutpb=0.2, 
+                                          ngen=generations, stats=stats, verbose=True)
+        
+        # Лучший индивид
+        best_ind = tools.selBest(pop, 1)[0]
+        
+        # Преобразование результатов к нужному формату
+        best_params = {
+            'lr': best_ind[0],
+            'l1_reg': best_ind[1],
+            'l2_reg': best_ind[2],
+            'dropout_rate': best_ind[3],
+            'units_lstm1': int(best_ind[4]),
+            'units_lstm2': int(best_ind[5]),
+            'batch_size': int(best_ind[6]),
+            'use_attention': bool(best_ind[7] > 0.5)
+        }
+        
+    else:
+        # Определение пространства поиска для байесовской оптимизации
+        pbounds = {
+            'lr': (0.0001, 0.01),
+            'l1_reg': (0.00001, 0.001),
+            'l2_reg': (0.00001, 0.001),
+            'dropout_rate': (0.1, 0.5),
+            'units_lstm1': (64, 256),
+            'units_lstm2': (32, 128),
+            'batch_size': (32, 256),
+            'use_attention': (0, 1)  # Будет округлено до 0 или 1
+        }
+        
+        # Создание оптимизатора
+        optimizer = BayesianOptimization(
+            f=model_cv,
+            pbounds=pbounds,
+            random_state=42
+        )
+        
+        # Запуск оптимизации
+        optimizer.maximize(init_points=5, n_iter=15)
+        
+        # Лучшие параметры
+        best_params = optimizer.max['params']
+        best_params['units_lstm1'] = int(best_params['units_lstm1'])
+        best_params['units_lstm2'] = int(best_params['units_lstm2'])
+        best_params['batch_size'] = int(best_params['batch_size'])
+        best_params['use_attention'] = bool(best_params['use_attention'] > 0.5)
+    
+    logger.info(f"Лучшие гиперпараметры: {best_params}")
+    
+    return best_params
+
+def train_best_model(X_train, y_train, X_test, y_test, best_params):
+    """Обучение модели с оптимальными гиперпараметрами"""
+    logger.info("Обучение модели с оптимальными гиперпараметрами")
+    
+    # Создание модели с лучшими параметрами
+    model = Sequential([
+        Bidirectional(LSTM(128, return_sequences=True, 
+                       kernel_regularizer=l1_l2(l1=best_params['l1_reg'], l2=best_params['l2_reg']),
+                       recurrent_regularizer=l1_l2(l1=best_params['l1_reg'], l2=best_params['l2_reg'])),
+                   input_shape=(X_train.shape[1], X_train.shape[2])),
+        BatchNormalization(),
+        Dropout(best_params['dropout_rate']),
+        
+        Bidirectional(LSTM(64, kernel_regularizer=l1_l2(l1=best_params['l1_reg'], l2=best_params['l2_reg']))),
+        BatchNormalization(),
+        Dropout(best_params['dropout_rate']),
+        
+        Dense(64, activation='relu', kernel_regularizer=l1_l2(l1=best_params['l1_reg'], l2=best_params['l2_reg'])),
+        BatchNormalization(),
+        Dropout(best_params['dropout_rate'] * 0.8),
+        
+        Dense(3, activation='softmax')
+    ])
+    
+    # Оптимизатор
+    optimizer = Adam(learning_rate=best_params['lr'], clipnorm=1.0)
+    model.compile(
+        optimizer=optimizer,
+        loss='sparse_categorical_crossentropy',
+        metrics=['accuracy']
+    )
+    
+    # Callbacks
+    callbacks = [
+        EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True),
+        ReduceLROnPlateau(monitor='val_loss', factor=0.2, patience=5, min_lr=0.00001),
+        ModelCheckpoint(os.path.join(CONFIG['model_dir'], 'best_optimized_model.h5'), 
+                       save_best_only=True, monitor='val_loss')
+    ]
+    
+    # Обучение модели
+    class_weights = calculate_class_weights(y_train)
+    history = model.fit(
+        X_train, y_train,
+        validation_data=(X_test, y_test),
+        epochs=CONFIG['epochs'],
+        batch_size=CONFIG['batch_size'],
+        callbacks=callbacks,
+        class_weight=class_weights,
+        verbose=1
+    )
+    
+    # Сохранение истории обучения
+    save_training_history(history)
+    
+    return model, history
+
+def train_xgboost_model(X_train, y_train, X_test, y_test):
+    """Обучение XGBoost модели для ансамбля"""
+    logger.info("Обучение XGBoost модели")
+    
+    # Подготовка данных
+    X_train_reshaped = X_train.reshape(X_train.shape[0], -1)
+    X_test_reshaped = X_test.reshape(X_test.shape[0], -1)
+    
+    # Создание и обучение модели
+    model = XGBClassifier(
+        n_estimators=200,
+        max_depth=6,
+        learning_rate=0.1,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        objective='multi:softproba',
+        num_class=3,
+        random_state=42,
+        n_jobs=-1
+    )
+    
+    model.fit(
+        X_train_reshaped, y_train,
+        eval_set=[(X_test_reshaped, y_test)],
+        eval_metric='mlogloss',
+        early_stopping_rounds=20,
+        verbose=True
+    )
+    
+    # Оценка модели
+    y_pred = model.predict(X_test_reshaped)
+    y_pred_proba = model.predict_proba(X_test_reshaped)
+    
+    accuracy = accuracy_score(y_test, y_pred)
+    f1 = f1_score(y_test, y_pred, average='weighted')
+    
+    logger.info(f"XGBoost - Accuracy: {accuracy:.4f}, F1: {f1:.4f}")
+    
+    # Сохранение модели
+    model_path = os.path.join(CONFIG['model_dir'], 'xgboost_model.pkl')
+    joblib.dump(model, model_path)
+    
+    # Анализ важности признаков
+    feature_importance = pd.DataFrame({
+        'Feature': [f'Feature_{i}' for i in range(X_train_reshaped.shape[1])],
+        'Importance': model.feature_importances_
+    })
+    feature_importance = feature_importance.sort_values('Importance', ascending=False)
+    
+    # Сохранение важности признаков
+    feature_importance.to_csv(os.path.join(CONFIG['data_dir'], 'xgboost_feature_importance.csv'))
+    
+    # Визуализация важности признаков
+    plt.figure(figsize=(14, 10))
+    plt.bar(feature_importance['Feature'].head(30), feature_importance['Importance'].head(30))
+    plt.xticks(rotation=90)
+    plt.title('Top 30 Feature Importance (XGBoost)')
+    plt.tight_layout()
+    plt.savefig(os.path.join(CONFIG['data_dir'], 'xgboost_feature_importance.png'))
+    plt.close()
+    
+    return model, feature_importance
+
+def analyze_feature_importance(model, X_train, feature_names=None):
+    """Анализ важности признаков с помощью SHAP"""
+    logger.info("Анализ важности признаков с помощью SHAP")
+    
+    # Подготовка данных
+    if len(X_train.shape) == 3:
+        X_sample = X_train[:100].reshape(100, -1)  # Используем подвыборку для ускорения
+    else:
+        X_sample = X_train[:100]
+    
+    # Генерация имен признаков, если они не предоставлены
+    if feature_names is None:
+        feature_names = [f'Feature_{i}' for i in range(X_sample.shape[1])]
+    
+    try:
+        # Инициализация SHAP explainer
+        explainer = shap.KernelExplainer(model.predict, X_sample)
+        
+        # Вычисление значений SHAP
+        shap_values = explainer.shap_values(X_sample)
+        
+        # Визуализация
+        plt.figure(figsize=(14, 12))
+        shap.summary_plot(shap_values, X_sample, feature_names=feature_names, show=False)
+        plt.tight_layout()
+        plt.savefig(os.path.join(CONFIG['data_dir'], 'shap_feature_importance.png'))
+        plt.close()
+        
+        # Сохранение средних абсолютных значений SHAP для каждого признака
+        shap_importance = []
+        for i, feature_shap_values in enumerate(shap_values):
+            mean_abs_shap = np.mean(np.abs(feature_shap_values), axis=0)
+            for j, feature_name in enumerate(feature_names):
+                shap_importance.append({
+                    'Feature': feature_name,
+                    'Class': i,
+                    'Mean_Abs_SHAP': mean_abs_shap[j]
+                })
+        
+        shap_df = pd.DataFrame(shap_importance)
+        shap_df.to_csv(os.path.join(CONFIG['data_dir'], 'shap_importance.csv'))
+        
+        logger.info("Анализ SHAP завершен и сохранен")
+    
+    except Exception as e:
+        logger.error(f"Ошибка при анализе SHAP: {e}")
+
+async def optimized_main_loop():
+    """Улучшенный основной цикл работы системы с дополнительными возможностями"""
+    try:
+        loop_count = 0
+        
+        while True:
+            loop_count += 1
+            logger.info(f"========== Цикл обработки #{loop_count} ==========")
+            
+            start = datetime.now() - timedelta(days=CONFIG['history_days'])
+            end = datetime.now()
+            
+            # Загрузка данных с повторными попытками
+            data = await fetch_data_with_retry(CONFIG['symbol'], CONFIG['interval'], start, end)
+            
+            if data is not None:
+                try:
+                    # Кешируем исходные данные
+                    data_path = os.path.join(CONFIG['data_dir'], f"{CONFIG['symbol'].replace('-', '_')}_{datetime.now().strftime('%Y%m%d')}.csv")
+                    data.to_csv(data_path)
+                    logger.info(f"Исходные данные сохранены в {data_path}")
+                    
+                    # Предварительная обработка данных с улучшенными функциями
+                    df = enhanced_preprocessing(data, fetch_external_data=True)
+                    
+                    # Сохранение предобработанных данных
+                    processed_path = os.path.join(CONFIG['data_dir'], f"processed_{CONFIG['symbol'].replace('-', '_')}_{datetime.now().strftime('%Y%m%d')}.csv")
+                    df.to_csv(processed_path)
+                    
+                    # Сохранение цен закрытия для финансовых метрик
+                    close_prices = df['Close'].values
+                    
+                    # Подготовка данных для модели
+                    X_train, X_test, y_train, y_test, scaler, test_dates = preprocess_data(df)
+                    
+                    # Отбор признаков
+                    if CONFIG['feature_selection']:
+                        logger.info("Запуск отбора признаков")
+                        X_train, X_test, feature_mask = feature_selection(X_train, y_train, X_test, n_features=min(50, X_train.shape[2] * X_train.shape[1]))
+                    
+                    # Аугментация данных для улучшения обучения
+                    logger.info("Выполнение аугментации данных")
+                    X_train_aug, y_train_aug = augment_time_series_data(X_train, y_train, n_samples=min(500, len(X_train) // 2))
+                    
+                    # Вычисление весов классов вместо перебалансировки
+                    class_weights = calculate_class_weights(y_train_aug)
+                    
+                    # Определение пути к модели
+                    model_path = os.path.join(CONFIG['model_dir'], 'best_model.h5')
+                    ensemble_model_paths = [os.path.join(CONFIG['model_dir'], f'model_{i+1}.h5') for i in range(CONFIG['ensemble_size'])]
+                    
+                    # Callbacks для обучения с улучшениями
+                    callbacks = [
+                        EarlyStopping(monitor='val_loss', patience=15, restore_best_weights=True),
+                        ReduceLROnPlateau(monitor='val_loss', factor=0.2, patience=5, min_lr=0.00001),
+                        ModelCheckpoint(model_path, save_best_only=True, monitor='val_loss'),
+                        # Добавляем TensorBoard для лучшей визуализации обучения
+                        TensorBoard(log_dir=os.path.join(CONFIG['data_dir'], 'logs', datetime.now().strftime("%Y%m%d-%H%M%S")),
+                                  histogram_freq=1, update_freq='epoch')
+                    ]
+                    
+                    # Оптимизация гиперпараметров на части данных (только периодически)
+                    if loop_count % 10 == 1:
+                        logger.info("Запуск оптимизации гиперпараметров")
+                        # Используем подвыборку данных для ускорения оптимизации
+                        sample_size = min(5000, len(X_train_aug))
+                        indices = np.random.choice(len(X_train_aug), sample_size, replace=False)
+                        X_train_sample = X_train_aug[indices]
+                        y_train_sample = y_train_aug[indices]
+                        
+                        # Разделение на тренировочную и валидационную выборки
+                        split_idx = int(0.8 * len(X_train_sample))
+                        X_train_opt = X_train_sample[:split_idx]
+                        y_train_opt = y_train_sample[:split_idx]
+                        X_val_opt = X_train_sample[split_idx:]
+                        y_val_opt = y_train_sample[split_idx:]
+                        
+                        # Оптимизация гиперпараметров с использованием генетического алгоритма
+                        best_params = optimize_hyperparams(X_train_opt, y_train_opt, X_val_opt, y_val_opt, use_genetic=True)
+                        
+                        # Сохраняем оптимальные параметры
+                        with open(os.path.join(CONFIG['data_dir'], 'best_hyperparams.json'), 'w') as f:
+                            import json
+                            json.dump(best_params, f)
+                    else:
+                        # Загружаем сохраненные параметры, если доступны
+                        best_params_path = os.path.join(CONFIG['data_dir'], 'best_hyperparams.json')
+                        if os.path.exists(best_params_path):
+                            with open(best_params_path, 'r') as f:
+                                import json
+                                best_params = json.load(f)
+                        else:
+                            best_params = None
+                    
+                    # Если выбран ансамбль моделей
+                    if CONFIG['use_ensemble']:
+                        # Проверяем, существуют ли уже модели в ансамбле
+                        existing_ensemble = all(os.path.exists(path) for path in ensemble_model_paths)
+                        
+                        if existing_ensemble:
+                            logger.info("Загрузка существующего ансамбля моделей")
+                            try:
+                                ensemble_models = [load_model(path) for path in ensemble_model_paths]
+                            except Exception as e:
+                                logger.error(f"Ошибка загрузки ансамбля: {e}")
+                                # Если загрузка не удалась, создаем новый ансамбль
+                                logger.info("Создание нового ансамбля моделей из-за ошибки загрузки")
+                                ensemble_models = create_ensemble_model((X_train_aug.shape[1], X_train_aug.shape[2]), 3, CONFIG['ensemble_size'])
+                            
+                            # Дообучение ансамбля
+                            ensemble_models, histories = train_ensemble(ensemble_models, X_train_aug, y_train_aug, X_test, y_test, callbacks)
+                        else:
+                            # Создание и обучение нового ансамбля
+                            logger.info("Создание нового ансамбля моделей")
+                            ensemble_models = create_ensemble_model((X_train_aug.shape[1], X_train_aug.shape[2]), 3, CONFIG['ensemble_size'])
+                            ensemble_models, histories = train_ensemble(ensemble_models, X_train_aug, y_train_aug, X_test, y_test, callbacks)
+                        
+                        # Если используется гибридный подход, добавляем XGBoost и традиционные ML модели
+                        if CONFIG['use_hybrid']:
+                            xgb_model, feature_importance = train_xgboost_model(X_train_aug, y_train_aug, X_test, y_test)
+                            
+                            # Анализ важности признаков для XGBoost
+                            analyze_feature_importance(xgb_model, X_train_aug.reshape(X_train_aug.shape[0], -1))
+                            
+                            # Добавляем RandomForest как дополнительную модель
+                            logger.info("Обучение Random Forest модели для ансамбля")
+                            rf_model = RandomForestClassifier(
+                                n_estimators=200, 
+                                max_depth=10,
+                                min_samples_split=5,
+                                min_samples_leaf=2,
+                                random_state=42,
+                                n_jobs=-1,
+                                class_weight='balanced'
+                            )
+                            
+                            # Подготовка данных для RandomForest
+                            X_train_rf = X_train_aug.reshape(X_train_aug.shape[0], -1)
+                            X_test_rf = X_test.reshape(X_test.shape[0], -1)
+                            
+                            # Обучение RandomForest
+                            rf_model.fit(X_train_rf, y_train_aug)
+                            
+                            # Оценка RandomForest
+                            rf_pred = rf_model.predict(X_test_rf)
+                            rf_accuracy = accuracy_score(y_test, rf_pred)
+                            rf_f1 = f1_score(y_test, rf_pred, average='weighted')
+                            logger.info(f"Random Forest результаты: Accuracy={rf_accuracy:.4f}, F1={rf_f1:.4f}")
+                            
+                            # Сохранение RandomForest модели
+                            joblib.dump(rf_model, os.path.join(CONFIG['model_dir'], 'random_forest_model.pkl'))
+                        
+                        # Предсказание с помощью ансамбля
+                        y_pred, y_pred_proba = ensemble_predict(ensemble_models, X_test)
+                        
+                        # Оценка ансамбля с использованием цен закрытия для финансовых метрик
+                        metrics = calculate_trading_metrics(y_test, y_pred, test_dates, y_pred_proba, close_prices[-len(y_test):])
+                        
+                        logger.info(f"Ensemble Accuracy: {metrics['accuracy']:.4f}, F1: {metrics['f1_score']:.4f}")
+                        
+                        # Проведение Монте-Карло симуляций для оценки устойчивости модели
+                        if loop_count % 5 == 0:  # Выполняем раз в 5 циклов для экономии ресурсов
+                            logger.info("Проведение Монте-Карло симуляций для оценки устойчивости")
+                            mc_stats = run_monte_carlo_simulation(
+                                ensemble_models[0], X_test, y_test, 
+                                close_prices[-len(y_test):],
+                                n_simulations=500
+                            )
+                        
+                        # Walk-forward валидация
+                        logger.info("Проведение walk-forward валидации с ансамблем")
+                        actual_wf, pred_wf, wf_accuracy, wf_f1, wf_roc_auc = implement_walk_forward_validation(
+                            X_test, y_test, ensemble_models[0], window_size=None, test_dates=test_dates)
+                        
+                        # Детальный анализ ансамбля
+                        evaluate_model(ensemble_models[0], X_test, y_test, test_dates, close_prices[-len(y_test):])
+                        
+                        # Расчет оптимального размера позиции для последнего предсказания
+                        # Используем ATR как меру волатильности
+                        last_atr = df['ATR'].iloc[-1] if 'ATR' in df.columns else df['Close'].pct_change().std() * df['Close'].iloc[-1]
+                        # Получаем уверенность модели в сигнале
+                        last_signal_idx = np.argmax(y_pred_proba[-1])
+                        last_signal_strength = y_pred_proba[-1][last_signal_idx]
+                        
+                        # Расчет размера позиции (предполагаем баланс 10000)
+                        position_info = calculate_position_size(
+                            signal_strength=last_signal_strength,
+                            account_balance=10000,
+                            volatility=last_atr,
+                            risk_per_trade=0.02
+                        )
+                        
+                        logger.info(f"Рекомендуемый размер позиции: {position_info['position_size']:.4f}")
+                        logger.info(f"Рекомендуемый стоп-лосс: {position_info['stop_loss_pips']:.4f}")
+                        logger.info(f"Риск на сделку: {position_info['risk_amount']:.2f}")
+                        
+                    else:
+                        # Создание модели с оптимальными гиперпараметрами, если доступны
+                        if best_params:
+                            logger.info("Создание модели с оптимальными гиперпараметрами")
+                            model = create_hybrid_model((X_train_aug.shape[1], X_train_aug.shape[2]))
+                        else:
+                            # Проверка наличия сохраненной модели
+                            if os.path.exists(model_path):
+                                logger.info("Загрузка существующей модели")
+                                try:
+                                    model = load_model(model_path)
+                                except Exception as e:
+                                    logger.error(f"Ошибка загрузки модели: {e}")
+                                    logger.info("Создание новой модели из-за ошибки загрузки")
+                                    model = create_hybrid_model((X_train_aug.shape[1], X_train_aug.shape[2]))
+                            else:
+                                # Создание новой модели, если модель не существует
+                                logger.info("Создание новой модели")
+                                model = create_hybrid_model((X_train_aug.shape[1], X_train_aug.shape[2]))
+                        
+                        # Временная валидация с использованием TimeSeriesSplit
+                        logger.info("Начало обучения с временной валидацией")
+                        tscv = TimeSeriesSplit(n_splits=5)
+                        for i, (train_idx, val_idx) in enumerate(tscv.split(X_train_aug)):
+                            fold_start = time.time()
+                            logger.info(f"Fold {i+1}/5")
+                            X_train_fold, X_val_fold = X_train_aug[train_idx], X_train_aug[val_idx]
+                            y_train_fold, y_val_fold = y_train_aug[train_idx], y_train_aug[val_idx]
+                            
+                            # Пересчитываем веса классов для текущего фолда
+                            fold_weights = calculate_class_weights(y_train_fold)
+                            
+                            # Обучение на текущем фолде
+                            model.fit(
+                                X_train_fold, y_train_fold,
+                                validation_data=(X_val_fold, y_val_fold),
+                                epochs=20,  # Меньше эпох для каждого фолда
+                                batch_size=128 if best_params is None else best_params.get('batch_size', 128),
+                                callbacks=callbacks,
+                                class_weight=fold_weights,
+                                verbose=1
+                            )
+                            logger.info(f"Fold {i+1} завершен за {time.time() - fold_start:.2f} секунд")
+                        
+                        # Финальное обучение на всех тренировочных данных
+                        logger.info("Начало финального обучения")
+                        history = model.fit(
+                            X_train_aug, y_train_aug,
+                            validation_data=(X_test, y_test),
+                            epochs=CONFIG['epochs'],
+                            batch_size=128 if best_params is None else best_params.get('batch_size', 128),
+                            callbacks=callbacks,
+                            class_weight=class_weights,
+                            verbose=1
+                        )
+                        
+                        # Сохранение архитектуры модели
+                        model_plot_path = os.path.join(CONFIG['data_dir'], 'model_architecture.png')
+                        plot_model(model, to_file=model_plot_path, show_shapes=True)
+                        
+                        # Сохранение истории обучения
+                        save_training_history(history)
+                        
+                        # Проведение Монте-Карло симуляций
+                        if loop_count % 5 == 0:
+                            logger.info("Проведение Монте-Карло симуляций для оценки устойчивости")
+                            mc_stats = run_monte_carlo_simulation(
+                                model, X_test, y_test, 
+                                close_prices[-len(y_test):],
+                                n_simulations=500
+                            )
+                        
+                        # Walk-forward валидация для временного ряда
+                        logger.info("Проведение walk-forward валидации")
+                        actual_wf, pred_wf, wf_accuracy, wf_f1, wf_roc_auc = implement_walk_forward_validation(
+                            X_test, y_test, model, window_size=None, test_dates=test_dates)
+                        
+                        # Стандартная оценка модели с финансовыми метриками
+                        metrics = evaluate_model(model, X_test, y_test, test_dates, close_prices[-len(y_test):])
+                    
+                    # Логирование результатов цикла
+                    logger.info(f"Цикл обработки #{loop_count} завершен:")
+                    logger.info(f"Standard - Accuracy: {metrics['accuracy']:.4f}, F1: {metrics['f1_score']:.4f}")
+                    logger.info(f"Walk-Forward - Accuracy: {wf_accuracy:.4f}, F1: {wf_f1:.4f}")
+                    logger.info(f"Торговые сигналы: {metrics['total_signals']}, "
+                               f"Покупка: {metrics['buy_signals']}, "
+                               f"Продажа: {metrics['sell_signals']}")
+                    
+                    # Если есть финансовые метрики, выводим их
+                    if 'financial_metrics' in metrics and metrics['financial_metrics']:
+                        fin_metrics = metrics['financial_metrics']
+                        logger.info(f"Финансовые показатели: Win Rate: {fin_metrics.get('win_rate', 'N/A'):.2f}, "
+                                  f"Profit Factor: {fin_metrics.get('profit_factor', 'N/A'):.2f}")
+                    
+                    # Ждем до следующего цикла
+                    logger.info(f"Ожидание {CONFIG['update_interval']} секунд до следующего цикла")
+                    await asyncio.sleep(CONFIG['update_interval'])
+                    
+                except Exception as e:
+                    logger.error(f"Ошибка в цикле обработки: {e}")
+                    import traceback
+                    logger.error(traceback.format_exc())
+                    await asyncio.sleep(300)  # 5 минут до следующей попытки
+            else:
+                logger.error("Не удалось получить данные")
+                await asyncio.sleep(300)  # 5 минут до следующей попытки
+                
+    except Exception as e:
+        logger.error(f"Критическая ошибка в основном цикле: {e}")
+        import traceback
+        logger.error(traceback.format_exc())
+    finally:
+        logger.info("Остановка бота")
+
+if __name__ == "__main__":
+    nest_asyncio.apply()  # Для корректной работы асинхронного кода
+    logger.info("Запуск улучшенной торговой системы")
+    asyncio.run(optimized_main_loop())
