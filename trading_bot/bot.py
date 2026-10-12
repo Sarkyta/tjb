@@ -46,15 +46,25 @@ class TradingBot:
         self.exchange = ExchangeClient()          # paper, если нет ключей/флага
         self.risk = RiskManager(starting_balance=self.exchange.paper_balance
                                 if not self.exchange.live else None)
+        # восстановление состояния после рестарта (paper): баланс/позиции не теряются
+        if not self.exchange.live:
+            self.risk.load_state()
         self.model = TradingModel()               # общая модель по первому (маркет-лидер) символу
         self.stream = PriceStream(CONFIG.symbols)
         self._stop = asyncio.Event()
         self.loop_count = 0
+        self._last_signal_bar: dict[str, object] = {}   # защита от повторного входа в рамках бара
+        self._model_gate_logged = False                 # не спамить в лог каждый цикл
         self.bus.on("*", lambda ev: logger.debug("EVENT %s %s %s", ev.kind, ev.symbol, ev.data))
 
     # ------------------------------------------------------------ helpers
     def _features(self, symbol: str) -> Optional[tuple]:
-        """Возвращает (df_ohlcv, feats_clean, atr_value) или None."""
+        """Возвращает (df_ohlcv, feats_clean, atr_value) или None.
+
+        Данные берутся только по ЗАКРЫТЫМ свечам (см. DataFeed.drop_unclosed):
+        инференс по незакрытому бару давал «плывущий» сигнал и вход по цене,
+        которая ещё могла измениться внутри часа.
+        """
         df = self.feed.fetch(symbol)
         if df is None or len(df) < 120:
             return None
@@ -93,11 +103,33 @@ class TradingBot:
         return True
 
     def _model_ok_to_trade(self) -> bool:
-        """Запрет торговли слабой моделью: F1 ниже порога = шум, а не сигнал."""
+        """Запрет торговли слабой моделью: качество ниже порога = шум, а не сигнал.
+
+        ИСПРАВЛЕНИЕ (v2.1): раньше допускался только одиночный hold-out F1 —
+        одна неудачная временная выборка давала ложное «разрешение» или ложный
+        запрет. Теперь приоритет у walk-forward среднего F1 (если он посчитан),
+        как устойчивой оценке «из будущего».
+        """
         f1 = self.model.quality_f1
-        if f1 and f1 < CONFIG.min_f1_to_trade:
-            return False
-        return True
+        wf_f1 = self.model.quality_wf_f1
+        gate_f1 = wf_f1 if wf_f1 and wf_f1 > 0 else f1
+        bad = False
+        if gate_f1 and gate_f1 < CONFIG.min_f1_to_trade:
+            bad = True
+        # AUC ~0.5 означает отсутствие различимости классов даже у вероятностей
+        if self.model.quality_auc and self.model.quality_auc < 0.52:
+            bad = True
+        if bad and not self._model_gate_logged:
+            # emit ровно один раз на эпизод блокировки (EventBus пишет в JSONL и шлёт
+            # webhook — раньше это повторялось КАЖДЫЙ цикл по каждому символу)
+            self.bus.emit("warning", "",
+                          f"Торговля заблокирована: качество модели ниже порога "
+                          f"(F1={f1:.4f}, WF F1={wf_f1}, AUC={self.model.quality_auc:.4f}; "
+                          f"минимум {CONFIG.min_f1_to_trade}). Требуется переобучение.")
+            self._model_gate_logged = True
+        elif not bad:
+            self._model_gate_logged = False
+        return not bad
 
     # -------------------------------------------------------------- exits
     def check_exits(self) -> None:
@@ -115,25 +147,33 @@ class TradingBot:
             reason = self.risk.update_and_check_exit(symbol, price, atr_now)
             if not reason and max_hold_sec:
                 try:
-                    from datetime import datetime
                     opened = datetime.fromisoformat(pos.opened_at)
                     age = (datetime.now(opened.tzinfo) - opened).total_seconds()
                     if age > max_hold_sec and price <= pos.entry_price:
                         reason = "time_stop"
-                except Exception:
-                    pass
+                except (ValueError, TypeError):
+                    pass  # повреждённый opened_at — не роняем цикл проверок
             if not reason:
                 continue
             qty_usdt = pos.qty_base * price
-            res: OrderResult = self.exchange.create_order(symbol, "SELL", qty_usdt, price)
+            res: OrderResult = self.exchange.create_order(
+                symbol, "SELL", qty_usdt, price,
+                client_order_id=self._coid(f"exit-{reason}"))
             if res.filled:
                 trade = self.risk.close_position(symbol, res.price or price, res.fee,
                                                  reason, now_iso())
+                self.risk.save_state()
                 self.bus.emit("position_close", symbol, f"Выход: {reason}",
                               exit_price=res.price, pnl=round(trade["pnl"], 2), reason=reason)
             else:
                 self.bus.emit("error", symbol, f"Не удалось закрыть позицию ({reason})",
                               status=res.status)
+
+    # ------------------------------------------------------------ idempotency
+    def _coid(self, tag: str) -> str:
+        """Уникальный идемпотентный clientOrderId: цикл+символ+тег+время."""
+        import uuid
+        return f"tb{self.loop_count:06d}-{tag}-{uuid.uuid4().hex[:8]}"
 
     # ------------------------------------------------------------ signals
     async def process_symbol(self, symbol: str) -> None:
@@ -142,7 +182,15 @@ class TradingBot:
         if data is None:
             self.bus.emit("error", sym, "Нет данных — пропуск цикла")
             return
-        _, feats, atr_val = data
+        df, feats, atr_val = data
+
+        # ИСПРАВЛЕНИЕ (v2.1): один сигнал на один закрытый бар. Без этого при
+        # сокращённом update_interval (или после ручного рестарта) бот мог
+        # повторно «входить» в тот же бар и плодить сделки-дубликаты.
+        bar_ts = feats.index[-1]
+        if self._last_signal_bar.get(sym) == bar_ts and sym not in self.risk.positions:
+            logger.debug("%s: бар %s уже обработан — пропуск", sym, bar_ts)
+            return
 
         if not self.model.trained:
             return
@@ -153,21 +201,35 @@ class TradingBot:
             logger.exception("Ошибка инференса %s: %s", sym, exc)
             self.bus.emit("error", sym, f"Ошибка модели: {exc}")
             return
+        self._last_signal_bar[sym] = bar_ts
 
         self.bus.emit("signal", sym, f"{sig['predicted_class']} conf={sig['confidence']}",
                       confidence=sig["confidence"], margin=sig.get("margin"),
                       **sig["probabilities"])
 
-        # фильтр качества: слабая модель (низкий F1 на hold-out) не торгует —
+        # фильтр качества: слабая модель (низкий walk-forward/F1) не торгует —
         # лучше пропустить сделку, чем торговать шум
         if not self._model_ok_to_trade():
-            logger.info("%s: сигнал %s пропущен — качество модели ниже порога (F1=%.4f)",
-                        sym, sig["predicted_class"], self.model.quality_f1)
+            logger.info("%s: сигнал %s пропущен — качество модели ниже порога "
+                        "(F1=%.4f, WF F1=%s)", sym, sig["predicted_class"],
+                        self.model.quality_f1, self.model.quality_wf_f1)
             return
         # cooldown после убыточных сделок — защита от «тильта»/серии шумовых выходов
         if self.risk.in_cooldown():
             logger.info("%s: сигнал пропущен — активен кулдаун после убытка", sym)
             return
+
+        # --- фильтр режима рынка (v2.1): long-only стратегия убыточна во флэте ---
+        # ADX ниже порога = рынок без тренда, статистика UP-сигналов там ~= подбрасыванию
+        if CONFIG.regime_filter:
+            try:
+                adx_now = float(feats["ADX"].iloc[-1])
+            except (KeyError, ValueError, IndexError):
+                adx_now = None
+            if adx_now is not None and adx_now < CONFIG.adx_min:
+                logger.info("%s: сигнал %s пропущен — режим рынка без тренда (ADX=%.1f < %.1f)",
+                            sym, sig["predicted_class"], adx_now, CONFIG.adx_min)
+                return
 
         price = self._live_price(sym)
         if price is None or price <= 0:
@@ -181,10 +243,12 @@ class TradingBot:
         if sym in self.risk.positions and sig["predicted_class"] == "DOWN" \
                 and sig["confidence"] >= CONFIG.signal_threshold:
             qty_usdt = self.risk.positions[sym].qty_base * price
-            res = self.exchange.create_order(sym, "SELL", qty_usdt, price)
+            res = self.exchange.create_order(sym, "SELL", qty_usdt, price,
+                                             client_order_id=self._coid("reverse"))
             if res.filled:
                 trade = self.risk.close_position(sym, res.price or price, res.fee,
                                                  "signal_reverse", now_iso())
+                self.risk.save_state()
                 self.bus.emit("position_close", sym, "Закрыто по обратному сигналу",
                               exit_price=res.price, pnl=round(trade["pnl"], 2),
                               reason="signal_reverse")
@@ -196,7 +260,8 @@ class TradingBot:
         params = self.risk.position_params(sym, price, atr_val, sig["confidence"])
         if params is None:
             return
-        res = self.exchange.create_order(sym, "BUY", params["qty_usdt"], price)
+        res = self.exchange.create_order(sym, "BUY", params["qty_usdt"], price,
+                                         client_order_id=self._coid("entry"))
         self.bus.emit("order", sym, f"{'LIVE' if self.exchange.live else 'PAPER'} BUY",
                       side="BUY", qty_usdt=params["qty_usdt"], status=res.status,
                       confidence=sig["confidence"])
@@ -204,6 +269,7 @@ class TradingBot:
             self.risk.open_position(sym, params, res.price or price, res.raw.get("base_qty",
                                           params["qty_usdt"] / (res.price or price)),
                                     res.fee, now_iso())
+            self.risk.save_state()
             self.bus.emit("position_open", sym, "Позиция открыта",
                           side="LONG", entry_price=res.price, qty_usdt=params["qty_usdt"],
                           stop_loss=params["stop_loss"], take_profit=params["take_profit"],

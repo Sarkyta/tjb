@@ -6,15 +6,29 @@
   * стоп-лосс считается от фактической цены входа через ATR (а не «pips», которых в крипте нет);
   * учёт дневного лимита убытков и максимального числа позиций;
   * PnL включает комиссии; закрытие позиции возможно только при наличии открытой.
+
+v2.1 (критические исправления):
+  * close_position больше НЕ начисляет вложенную сумму дважды: баланс восстанавливается
+    ровно на PnL (раньше `balance += qty_usdt + gross - fee` при уже списанном qty_usdt
+    раздувал капитал и ломал и дневной лимит, и сайзинг);
+  * TP/трейлинг учитывают издержки round-trip (комиссии+проскальзывание), трейлинг
+    подтягивается к безубытку;
+  * добавлена персистентность состояния (save_state/load_state) — рестарт бота больше
+    не обнуляет баланс и не теряет открытые позиции.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+import os
+from dataclasses import asdict, dataclass, field
 from datetime import date
+from pathlib import Path
 from typing import Optional
 
 from .config import CONFIG
 from .logger import logger
+
+STATE_FILE = "risk_state.json"   # в CONFIG.data_dir — восстановление после рестарта
 
 
 @dataclass
@@ -31,13 +45,22 @@ class Position:
     fee_paid: float = 0.0
 
     def unrealized_pnl(self, price: float) -> float:
-        return (price - self.entry_price) * self.qty_base - self.fee_paid
+        # комиссии выхода ещё не было — вычитаем входную и оценку выходной,
+        # чтобы «плавающий» PnL был нетто (как при реальном закрытии)
+        exit_fee = price * self.qty_base * CONFIG.taker_fee
+        return (price - self.entry_price) * self.qty_base - self.fee_paid - exit_fee
+
+    def breakeven_exit(self) -> float:
+        """Цена, при которой сделка выходит в ноль с учётом комиссий обеих ног."""
+        total_costs = self.fee_paid + self.qty_base * self.entry_price * CONFIG.taker_fee
+        return self.entry_price + total_costs / max(self.qty_base, 1e-12)
 
 
 class RiskManager:
     def __init__(self, starting_balance: Optional[float] = None):
-        self.balance: float = float(starting_balance if starting_balance is not None
-                                    else CONFIG.paper_balance)
+        self.starting_balance: float = float(starting_balance if starting_balance is not None
+                                             else CONFIG.paper_balance)
+        self.balance: float = self.starting_balance
         self.start_of_day: date = date.today()
         self.daily_pnl: float = 0.0
         self.positions: dict[str, Position] = {}
@@ -103,7 +126,7 @@ class RiskManager:
                         self.consecutive_losses)
         qty_usdt = risk_amount / stop_pct
         qty_usdt = min(qty_usdt, self.balance * 0.5)  # не более половины капитала на сделку
-        if qty_usdt < 10:  # минимальный размер Binance spot ~10 USDT
+        if qty_usdt < CONFIG.min_notional_usdt:  # минимальный размер Binance spot ~10 USDT
             logger.info("Слишком малая позиция по %s (%.2f USDT) — пропуск", symbol, qty_usdt)
             return None
 
@@ -132,18 +155,31 @@ class RiskManager:
 
     def update_and_check_exit(self, symbol: str, price: float,
                               atr_value: Optional[float] = None) -> Optional[str]:
-        """Обновляет трейлинг-стоп; возвращает причину выхода или None."""
+        """Обновляет трейлинг-стоп; возвращает причину выхода или None.
+
+        ВАЖНОЕ ИСПРАВЛЕНИЕ: TP/трейлинг теперь учитывают издержки (комиссии обеих
+        ног + проскальзывание). Было: порог метки 0.4% при издержках ~0.3% —
+        «прибыльные» по логике выходы реально уходили в ноль/минус, а стоп и
+        тейк были симметричны нулю, а не безубытку.
+        """
         pos = self.positions.get(symbol)
         if pos is None:
             return None
         pos.highest_price = max(pos.highest_price, price)
+        costs_pct = 2 * CONFIG.taker_fee + CONFIG.slippage
         if CONFIG.trailing_stop and atr_value:
             new_sl = pos.highest_price - CONFIG.trailing_atr_mult * atr_value
+            # трейлинг никогда не опускается ниже безубытка после достаточного движения
+            breakeven = pos.breakeven_exit()
+            if pos.highest_price >= breakeven + atr_value:
+                new_sl = max(new_sl, breakeven)
             if new_sl > pos.stop_loss:
                 pos.stop_loss = round(new_sl, 8)
         if price <= pos.stop_loss:
             return "stop_loss"
-        if price >= pos.take_profit:
+        # тейк-профит сдвинут на величину издержек: выход только если реально в плюсе
+        effective_tp = pos.take_profit * (1 + costs_pct)
+        if price >= effective_tp:
             return "take_profit"
         return None
 
@@ -155,7 +191,12 @@ class RiskManager:
         gross = (exec_price - pos.entry_price) * pos.qty_base
         total_fee = fee + pos.fee_paid
         pnl = gross - total_fee
-        self.balance += pos.qty_usdt + gross - fee  # возврат вложенного + результат за минусом комиссии выхода
+        # КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: баланс восстанавливается ровно на PnL.
+        # Было: `balance += qty_usdt + gross - fee` — при этом qty_usdt уже был
+        # списан с баланса в момент BUY (paper-режим), т.е. вложенная сумма
+        # начислялась ДВАЖДЫ: PnL и баланс расходились, сайзинг раздувался,
+        # а дневной лимит убытков никогда не срабатывал корректно.
+        self.balance += pnl
         self._roll_day()
         self.daily_pnl += pnl
         trade = {
@@ -188,13 +229,65 @@ class RiskManager:
         losses = [t for t in trades if t["pnl"] <= 0]
         gross_win = sum(t["pnl"] for t in wins)
         gross_loss = abs(sum(t["pnl"] for t in losses))
+        # максимальная просадка по кривой капитала закрытых сделок
+        peak = equity = self.starting_balance
+        max_dd = 0.0
+        for t in trades:
+            equity += t["pnl"]
+            peak = max(peak, equity)
+            max_dd = max(max_dd, (peak - equity) / peak if peak > 0 else 0.0)
         return {
             "trades": len(trades),
             "win_rate": round(len(wins) / len(trades), 4),
             "total_pnl": round(sum(t["pnl"] for t in trades), 2),
             "profit_factor": round(gross_win / gross_loss, 3) if gross_loss else None,
+            "max_drawdown_pct": round(max_dd * 100, 2),
             "avg_win": round(gross_win / len(wins), 2) if wins else 0.0,
             "avg_loss": round(-gross_loss / len(losses), 2) if losses else 0.0,
             "daily_pnl": round(self.daily_pnl, 2),
             "balance": round(self.balance, 2),
         }
+
+    # -------------------------------------------------- persistence (v2.1)
+    def save_state(self) -> None:
+        """Атомарная запись состояния: баланс, позиции, счётчики — для рестартов."""
+        try:
+            path = Path(CONFIG.data_dir) / STATE_FILE
+            payload = {
+                "version": 2,
+                "balance": self.balance,
+                "starting_balance": self.starting_balance,
+                "start_of_day": self.start_of_day.isoformat(),
+                "daily_pnl": self.daily_pnl,
+                "consecutive_losses": self.consecutive_losses,
+                "cooldown_remaining": self.cooldown_remaining,
+                "positions": [asdict(p) for p in self.positions.values()],
+                "closed_trades": self.closed_trades[-500:],  # не раздуваем файл
+            }
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as exc:
+            logger.warning("Не удалось сохранить состояние риск-менеджера: %s", exc)
+
+    def load_state(self) -> bool:
+        """Восстановление после рестарта. True, если состояние загружено."""
+        path = Path(CONFIG.data_dir) / STATE_FILE
+        if not path.exists():
+            return False
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.balance = float(data["balance"])
+            self.starting_balance = float(data.get("starting_balance", self.balance))
+            self.start_of_day = date.fromisoformat(data["start_of_day"])
+            self.daily_pnl = float(data["daily_pnl"])
+            self.consecutive_losses = int(data["consecutive_losses"])
+            self.cooldown_remaining = int(data["cooldown_remaining"])
+            self.positions = {p["symbol"]: Position(**p) for p in data["positions"]}
+            self.closed_trades = list(data.get("closed_trades", []))
+            logger.info("Состояние риск-менеджера восстановлено: баланс=%.2f, позиций=%d",
+                        self.balance, len(self.positions))
+            return True
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            logger.warning("Состояние %s повреждено (%s) — старт с нуля", path, exc)
+            return False

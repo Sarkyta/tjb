@@ -4,6 +4,10 @@
   * единый источник конфигурации (было: CONFIG['symbols'] и обращение к CONFIG['symbol'] — KeyError);
   * ключи API только из переменных окружения / .env, а не пустые строки в коде;
   * явные типы значений и приведение env-переменных.
+
+v2.1:
+  * добавлены фильтры качества входа (режим рынка по ADX, минимальный notional,
+    торговля только по закрытым свечам) — см. соответствующие поля ниже.
 """
 from __future__ import annotations
 
@@ -96,6 +100,15 @@ class Config:
     cooldown_bars_after_loss: int = _env_int("TB_COOLDOWN_BARS", 2)  # пауза после убытка
     taker_fee: float = _env_float("TB_TAKER_FEE", 0.001)      # комиссия Binance spot
     slippage: float = _env_float("TB_SLIPPAGE", 0.0005)
+    min_notional_usdt: float = _env_float("TB_MIN_NOTIONAL", 10.0)  # minNotional Binance spot
+
+    # --- Фильтры качества входа (v2.1) ------------------------------------------
+    # Порог уверенности должен перекрывать издержки round-trip: сигнал с ожидаемым
+    # движением меньше (2*taker + slippage) гарантированно убыточен до шума.
+    min_edge_over_costs: bool = _env_bool("TB_MIN_EDGE_FILTER", True)
+    regime_filter: bool = _env_bool("TB_REGIME_FILTER", True)   # торговать только в тренде
+    adx_min: float = _env_float("TB_ADX_MIN", 20.0)             # порог силы тренда
+    only_closed_candles: bool = _env_bool("TB_ONLY_CLOSED_CANDLES", True)
 
     # --- Биржа / API -------------------------------------------------------------
     exchange: str = _env_str("TB_EXCHANGE", "binance")
