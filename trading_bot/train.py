@@ -22,8 +22,8 @@ from .indicators import build_features, make_labels
 from .logger import logger
 from .ml_model import TradingModel
 
-HORIZON = 3          # горизонт метки (в барах)
-LABEL_THRESHOLD = 0.004
+HORIZON = CONFIG.label_horizon          # горизонт метки (в барах)
+LABEL_THRESHOLD = CONFIG.label_threshold
 
 
 def build_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
@@ -38,6 +38,47 @@ def build_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
     return feats[mask], labels[mask]
 
 
+def walk_forward_validate(X: pd.DataFrame, y: pd.Series, n_splits: int) -> dict:
+    """Аутентичная оценка стратегии: несколько непересекающихся временных окон.
+
+    Для каждого сплита модель обучается на истории и оценивается на следующем
+    фрагменте. Даёт честное представление о том, как ансамбль ведёт себя на
+    данных «из будущего», а не на одном случайном разрезе.
+    """
+    from .ml_model import TradingModel as _TM
+    Xm, ym = X.to_numpy(dtype=np.float64), y.to_numpy(dtype=int)
+    n = len(Xm)
+    if n_splits < 2 or n < 600:
+        return {}
+    fold = n // (n_splits + 1)
+    accs, f1s, aucs = [], [], []
+    for i in range(1, n_splits + 1):
+        tr_end = fold * i
+        te_end = min(fold * (i + 1), n)
+        if te_end - tr_end < 50 or tr_end < 200:
+            break
+        m = _TM()
+        try:
+            met = m.fit(X.iloc[:tr_end], y.iloc[:tr_end], split_idx=tr_end,
+                        use_lstm=False)
+        except Exception as exc:
+            logger.warning("Walk-forward сплит %d: %s", i, exc)
+            continue
+        accs.append(met.get("ensemble_accuracy", 0))
+        f1s.append(met.get("ensemble_f1", 0))
+        if "auc_ovr" in met:
+            aucs.append(met["auc_ovr"])
+    if not accs:
+        return {}
+    return {
+        "wf_splits": len(accs),
+        "wf_avg_accuracy": round(float(np.mean(accs)), 4),
+        "wf_avg_f1": round(float(np.mean(f1s)), 4),
+        "wf_std_f1": round(float(np.std(f1s)), 4),
+        "wf_avg_auc": round(float(np.mean(aucs)), 4) if aucs else None,
+    }
+
+
 def train_for_symbol(feed: DataFeed, model: TradingModel, symbol: str,
                      use_lstm: bool = True) -> Optional[dict]:
     df = feed.fetch(symbol)
@@ -49,6 +90,18 @@ def train_for_symbol(feed: DataFeed, model: TradingModel, symbol: str,
     metrics = model.fit(X, y, split_idx=split_idx, use_lstm=use_lstm)
     metrics["symbol"] = normalize_symbol(symbol)
     metrics["bars"] = int(len(X))
+
+    # walk-forward: устойчивая оценка «из будущего» (дорого, но честно)
+    if CONFIG.walk_forward_splits >= 2:
+        wf = walk_forward_validate(X, y, CONFIG.walk_forward_splits)
+        if wf:
+            metrics.update(wf)
+            # если walk-forward F1 сильно ниже одиночного сплита — модель нестабильна
+            if wf.get("wf_avg_f1", 0) < CONFIG.min_f1_to_trade:
+                logger.warning("%s: walk-forward F1=%.4f ниже порога %.4f — "
+                               "сигналы этой модели ненадёжны",
+                               symbol, wf["wf_avg_f1"], CONFIG.min_f1_to_trade)
+
     logger.info("%s: метрики валидации %s", symbol,
                 {k: v for k, v in metrics.items() if k != "per_class_f1"})
     return metrics

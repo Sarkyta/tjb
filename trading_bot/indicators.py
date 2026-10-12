@@ -96,12 +96,39 @@ def adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> 
     return dx.ewm(alpha=1 / period, adjust=False).mean().fillna(0.0)
 
 
+def williams_r(high: pd.Series, low: pd.Series, close: pd.Series,
+               period: int = 14) -> pd.Series:
+    ll = low.rolling(period).min()
+    hh = high.rolling(period).max()
+    wr = -100 * (hh - close) / (hh - ll).replace(0.0, np.nan)
+    return wr.fillna(-50.0)
+
+
+def cci(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 20) -> pd.Series:
+    tp = (high + low + close) / 3.0
+    sma = tp.rolling(period).mean()
+    mad = tp.rolling(period).apply(lambda x: np.abs(x - x.mean()).mean(), raw=True)
+    return ((tp - sma) / (0.015 * mad.replace(0.0, np.nan))).clip(-300, 300).fillna(0.0)
+
+
+def roc(close: pd.Series, period: int = 10) -> pd.Series:
+    return close.pct_change(period)
+
+
+def obv(close: pd.Series, volume: pd.Series) -> pd.Series:
+    direction = np.sign(close.diff()).fillna(0.0)
+    return (direction * volume).cumsum()
+
+
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
     """Возвращает DataFrame признаков по OHLCV-входу (колонки Open/High/Low/Close/Volume)."""
     out = pd.DataFrame(index=df.index)
     close, high, low, vol = df["Close"], df["High"], df["Low"], df["Volume"]
 
     out["RSI"] = rsi(close)
+    out["WILLIAMS_R"] = williams_r(high, low, close)
+    out["CCI"] = cci(high, low, close)
+    out["ROC_10"] = roc(close, 10)
     out["ATR"] = atr(high, low, close)
     out = out.join(macd(close))
     out = out.join(bollinger(close))
@@ -129,6 +156,21 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     if "taker_buy_base" in df.columns:
         taker = pd.to_numeric(df["taker_buy_base"], errors="coerce")
         out["TAKER_IMBALANCE"] = (2 * taker / vol.replace(0.0, np.nan)) - 1.0
+
+    # OBV как нормализованный осциллятор (кумулятивный объём сам по себе нестационарен)
+    obv_series = obv(close, vol)
+    out["OBV_NORM"] = (obv_series - obv_series.rolling(50).mean()) / \
+        obv_series.rolling(50).std().replace(0.0, np.nan)
+
+    # лаги доходности — модель учитывает автокорреляцию рынка
+    for lag in (1, 2, 3):
+        out[f"RET_LAG_{lag}"] = ret.shift(lag)
+    out["RSI_LAG_1"] = out["RSI"].shift(1) / 100.0
+    out["MACD_HIST_LAG_1"] = out["MACD_hist"].shift(1)
+
+    # режим рынка: сила тренда / шум (эффективность Кауфмана-подобная мера)
+    eff = ret.rolling(20).sum().abs() / ret.abs().rolling(20).sum().replace(0.0, np.nan)
+    out["TREND_EFFICIENCY"] = eff
 
     # календарные признаки цикличности
     idx = df.index

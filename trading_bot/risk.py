@@ -42,6 +42,8 @@ class RiskManager:
         self.daily_pnl: float = 0.0
         self.positions: dict[str, Position] = {}
         self.closed_trades: list[dict] = []
+        self.consecutive_losses: int = 0     # серия убытков -> кулдаун и снижение риска
+        self.cooldown_remaining: int = 0     # циклов бота до разрешения новых входов
 
     # ------------------------------------------------------------- limits
     def _roll_day(self) -> None:
@@ -51,8 +53,21 @@ class RiskManager:
             self.start_of_day = today
             self.daily_pnl = 0.0
 
+    def in_cooldown(self) -> bool:
+        """True, если после серии убытков действует пауза перед новыми входами."""
+        if self.cooldown_remaining > 0:
+            return True
+        return False
+
+    def tick_cooldown(self) -> None:
+        """Вызывается раз за цикл бота — уменьшает счётчик паузы."""
+        if self.cooldown_remaining > 0:
+            self.cooldown_remaining -= 1
+
     def can_open(self) -> tuple[bool, str]:
         self._roll_day()
+        if self.in_cooldown():
+            return False, f"кулдаун после серии убытков ({self.cooldown_remaining} циклов)"
         if len(self.positions) >= CONFIG.max_open_positions:
             return False, f"достигнут максимум открытых позиций ({CONFIG.max_open_positions})"
         max_loss = self.balance * CONFIG.max_daily_loss
@@ -81,6 +96,11 @@ class RiskManager:
         conf_scale = min(1.0, max(0.0, (confidence - CONFIG.signal_threshold)
                                   / (1.0 - CONFIG.signal_threshold))) * 0.5 + 0.5
         risk_amount = self.balance * CONFIG.risk_per_trade * conf_scale
+        # анти-тильт: после 2+ убытков подряд режем риск вдвое
+        if self.consecutive_losses >= 2:
+            risk_amount *= 0.5
+            logger.info("Серия убытков (%d) — риск сделки снижен вдвое",
+                        self.consecutive_losses)
         qty_usdt = risk_amount / stop_pct
         qty_usdt = min(qty_usdt, self.balance * 0.5)  # не более половины капитала на сделку
         if qty_usdt < 10:  # минимальный размер Binance spot ~10 USDT
@@ -144,6 +164,17 @@ class RiskManager:
             "reason": reason, "opened_at": pos.opened_at, "closed_at": closed_at,
         }
         self.closed_trades.append(trade)
+        # анти-тильт: серия из 3 убытков подряд -> кулдаун на N циклов;
+        # после 2 убытков подряд риск следующей сделки снижается вдвое
+        if pnl < 0:
+            self.consecutive_losses += 1
+            if self.consecutive_losses >= 3:
+                self.cooldown_remaining = CONFIG.cooldown_bars_after_loss
+                self.consecutive_losses = 0
+                logger.warning("Серия из 3 убытков — кулдаун %d цикл(ов)",
+                               self.cooldown_remaining)
+        else:
+            self.consecutive_losses = 0
         logger.info("Закрыта %s (%s): PnL=%.2f, баланс=%.2f", symbol, reason, pnl, self.balance)
         return trade
 
