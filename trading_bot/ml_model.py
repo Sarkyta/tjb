@@ -150,6 +150,7 @@ class TradingModel:
         self.trained = False
         self.quality_f1: float = 0.0     # weighted F1 на последнем hold-out
         self.quality_auc: float = 0.0    # OvR AUC на последнем hold-out
+        self.quality_wf_f1: Optional[float] = None  # средний walk-forward F1 (если посчитан)
 
     # ----------------------------------------------------------- training
     def fit(self, df: pd.DataFrame, labels: pd.Series,
@@ -371,6 +372,7 @@ class TradingModel:
         meta = {"feature_names": self.feature_names, "trained": self.trained,
                 "has_lstm": self.lstm is not None, "seed": CONFIG.seed,
                 "quality_f1": self.quality_f1, "quality_auc": self.quality_auc,
+                "quality_wf_f1": self.quality_wf_f1,
                 "ensemble_weights": list(self.ensemble_weights)}
         self._meta_path(model_dir).write_text(json.dumps(meta, ensure_ascii=False, indent=2),
                                               encoding="utf-8")
@@ -404,6 +406,8 @@ class TradingModel:
             self.trained = bool(meta.get("trained"))
             self.quality_f1 = float(meta.get("quality_f1", 0.0))
             self.quality_auc = float(meta.get("quality_auc", 0.0))
+            wf = meta.get("quality_wf_f1")
+            self.quality_wf_f1 = float(wf) if wf is not None else None
             if meta.get("has_lstm") and HAS_TORCH:
                 lpath = Path(model_dir) / "lstm.pt"
                 if lpath.exists():

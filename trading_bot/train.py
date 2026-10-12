@@ -96,6 +96,7 @@ def train_for_symbol(feed: DataFeed, model: TradingModel, symbol: str,
         wf = walk_forward_validate(X, y, CONFIG.walk_forward_splits)
         if wf:
             metrics.update(wf)
+            model.quality_wf_f1 = wf.get("wf_avg_f1")
             # если walk-forward F1 сильно ниже одиночного сплита — модель нестабильна
             if wf.get("wf_avg_f1", 0) < CONFIG.min_f1_to_trade:
                 logger.warning("%s: walk-forward F1=%.4f ниже порога %.4f — "

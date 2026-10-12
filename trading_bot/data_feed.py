@@ -26,6 +26,12 @@ _INTERVAL_MAP = {  # нативные интервалы Binance
     "1d": "1d", "1w": "1w",
 }
 
+_PANDAS_FREQ = {  # длительность бара для проверки «свеча закрыта?»
+    "1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min",
+    "1h": "1h", "2h": "2h", "4h": "4h", "6h": "6h", "8h": "8h", "12h": "12h",
+    "1d": "1D", "1w": "7D",
+}
+
 
 def normalize_symbol(symbol: str) -> str:
     """'BTC-USD' / 'btcusdt' / 'BTC/USDT' -> 'BTCUSDT' (для Binance)."""
@@ -155,8 +161,34 @@ class DataFeed:
             return None
 
     # ------------------------------------------------------------- aggregate
-    def fetch(self, symbol: str, use_cache_fallback: bool = True) -> Optional[pd.DataFrame]:
-        """Основной метод: пытается каждый источник по порядку, затем кэш."""
+    @staticmethod
+    def drop_unclosed(df: pd.DataFrame, interval: Optional[str] = None) -> pd.DataFrame:
+        """Удаляет последнюю свечу, если она ещё НЕ закрылась.
+
+        КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: Binance klines возвращает текущую (открытую)
+        свечу. Обучение/инференс по ней = торговля по незакрытым данным:
+        признаки (RSI/ATR/MACD...) «плывут» до конца часа, сигнал на открытой
+        свече нестабичен и противоречит бэктесту, где метки считаются по
+        закрытым барам.
+        """
+        if df is None or df.empty:
+            return df
+        interval = interval or CONFIG.interval
+        try:
+            step = pd.Timedelta(_PANDAS_FREQ.get(interval, "1h"))
+        except Exception:
+            return df
+        last_open = df.index[-1]
+        if pd.Timestamp.now(tz="UTC") < last_open + step:
+            return df.iloc[:-1]
+        return df
+
+    def fetch(self, symbol: str, use_cache_fallback: bool = True,
+              include_unclosed: bool = False) -> Optional[pd.DataFrame]:
+        """Основной метод: пытается каждый источник по порядку, затем кэш.
+
+        По умолчанию возвращает ТОЛЬКО закрытые свечи (include_unclosed=False).
+        """
         df = self.fetch_binance(symbol)
         source = "binance"
         if df is None or len(df) < 50:
@@ -166,13 +198,15 @@ class DataFeed:
 
         if df is not None and not df.empty:
             self._save_cache(symbol, df)
+            if not include_unclosed:
+                df = self.drop_unclosed(df)
             logger.info("%s: %d баров получено из %s", normalize_symbol(symbol), len(df), source)
             return df
 
         if use_cache_fallback:
             cached = self._load_cache(symbol)
             if cached is not None and not cached.empty:
-                return cached
+                return cached if include_unclosed else self.drop_unclosed(cached)
         logger.error("Не удалось получить данные по %s ни из одного источника", symbol)
         return None
 
