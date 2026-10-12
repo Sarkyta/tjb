@@ -72,6 +72,11 @@ class Config:
     epochs: int = _env_int("TB_EPOCHS", 40)
     batch_size: int = _env_int("TB_BATCH_SIZE", 64)
     retrain_every_loops: int = _env_int("TB_RETRAIN_EVERY", 12)  # переобучение раз в N циклов
+    # Порог качества: модель с F1 ниже этого значения не допускается к торговле
+    min_f1_to_trade: float = _env_float("TB_MIN_F1_TO_TRADE", 0.38)
+    walk_forward_splits: int = _env_int("TB_WALK_FORWARD_SPLITS", 4)  # 0 = выключено
+    label_horizon: int = _env_int("TB_LABEL_HORIZON", 3)      # горизонт метки (бары)
+    label_threshold: float = _env_float("TB_LABEL_THRESHOLD", 0.004)
 
     # --- Торговля -----------------------------------------------------------------
     use_live_trading: bool = _env_bool("TB_LIVE_TRADING", False)   # по умолчанию ЗАПРЕЩЕН
@@ -87,6 +92,8 @@ class Config:
     take_profit_rr: float = _env_float("TB_TAKE_PROFIT_RR", 1.5)
     trailing_stop: bool = _env_bool("TB_TRAILING_STOP", True)
     trailing_atr_mult: float = _env_float("TB_TRAILING_ATR_MULT", 1.5)
+    max_hold_hours: int = _env_int("TB_MAX_HOLD_HOURS", 48)   # time-stop для «зависших» позиций
+    cooldown_bars_after_loss: int = _env_int("TB_COOLDOWN_BARS", 2)  # пауза после убытка
     taker_fee: float = _env_float("TB_TAKER_FEE", 0.001)      # комиссия Binance spot
     slippage: float = _env_float("TB_SLIPPAGE", 0.0005)
 

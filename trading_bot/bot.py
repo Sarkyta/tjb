@@ -92,8 +92,17 @@ class TradingBot:
                                                             if isinstance(v, (int, float))})
         return True
 
+    def _model_ok_to_trade(self) -> bool:
+        """Запрет торговли слабой моделью: F1 ниже порога = шум, а не сигнал."""
+        f1 = self.model.quality_f1
+        if f1 and f1 < CONFIG.min_f1_to_trade:
+            return False
+        return True
+
     # -------------------------------------------------------------- exits
     def check_exits(self) -> None:
+        # время жизни позиции: дольше max_hold_hours без профита — выход (time stop)
+        max_hold_sec = CONFIG.max_hold_hours * 3600 if hasattr(CONFIG, "max_hold_hours") else 0
         for symbol in list(self.risk.positions.keys()):
             pos = self.risk.positions[symbol]
             price = self._live_price(symbol)
@@ -104,6 +113,15 @@ class TradingBot:
             if f:
                 atr_now = f[2]
             reason = self.risk.update_and_check_exit(symbol, price, atr_now)
+            if not reason and max_hold_sec:
+                try:
+                    from datetime import datetime
+                    opened = datetime.fromisoformat(pos.opened_at)
+                    age = (datetime.now(opened.tzinfo) - opened).total_seconds()
+                    if age > max_hold_sec and price <= pos.entry_price:
+                        reason = "time_stop"
+                except Exception:
+                    pass
             if not reason:
                 continue
             qty_usdt = pos.qty_base * price
@@ -137,7 +155,19 @@ class TradingBot:
             return
 
         self.bus.emit("signal", sym, f"{sig['predicted_class']} conf={sig['confidence']}",
-                      confidence=sig["confidence"], **sig["probabilities"])
+                      confidence=sig["confidence"], margin=sig.get("margin"),
+                      **sig["probabilities"])
+
+        # фильтр качества: слабая модель (низкий F1 на hold-out) не торгует —
+        # лучше пропустить сделку, чем торговать шум
+        if not self._model_ok_to_trade():
+            logger.info("%s: сигнал %s пропущен — качество модели ниже порога (F1=%.4f)",
+                        sym, sig["predicted_class"], self.model.quality_f1)
+            return
+        # cooldown после убыточных сделок — защита от «тильта»/серии шумовых выходов
+        if self.risk.in_cooldown():
+            logger.info("%s: сигнал пропущен — активен кулдаун после убытка", sym)
+            return
 
         price = self._live_price(sym)
         if price is None or price <= 0:
@@ -192,6 +222,7 @@ class TradingBot:
                 logger.exception("Цикл по %s: %s", symbol, exc)
                 self.bus.emit("error", symbol, f"Сбой цикла: {exc}")
         self.check_exits()
+        self.risk.tick_cooldown()
         stats = self.risk.stats()
         logger.info("Итоги: сделок=%s win_rate=%s PnL=%s баланс=%s",
                     stats["trades"], stats["win_rate"], stats["total_pnl"], stats["balance"])
@@ -206,8 +237,25 @@ class TradingBot:
                 await self.run_cycle()
                 if self.loop_count % CONFIG.retrain_every_loops == 0:
                     logger.info("Плановое переобучение модели")
-                    self.model.trained = False
-                    await self.ensure_model()
+                    old_f1 = self.model.quality_f1
+                    new_model = TradingModel(feature_names=self.model.feature_names or None)
+                    loop = asyncio.get_running_loop()
+                    primary = normalize_symbol(CONFIG.symbols[0])
+                    metrics = await loop.run_in_executor(
+                        None, train_for_symbol, self.feed, new_model, primary, True)
+                    # модель-чемпион: новая модель заменяет старую ТОЛЬКО если не хуже
+                    if metrics and new_model.quality_f1 >= old_f1 - 1e-9:
+                        self.model = new_model
+                        save_metrics(metrics)
+                        self.model.save()
+                        self.bus.emit("info", primary,
+                                      f"Переобучение принято (F1 {old_f1:.4f} -> "
+                                      f"{new_model.quality_f1:.4f})")
+                    else:
+                        self.bus.emit("warning", primary,
+                                      f"Переобучение отклонено: F1 новой модели "
+                                      f"{(metrics or {}).get('ensemble_f1', 'n/a')} < "
+                                      f"текущей {old_f1:.4f} — оставляем старую")
             except Exception as exc:
                 logger.exception("Критический сбой цикла: %s", exc)
                 self.bus.emit("error", "", f"Критический сбой: {exc}")

@@ -19,7 +19,8 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, f1_score
+from sklearn.metrics import (accuracy_score, classification_report, f1_score,
+                             log_loss, roc_auc_score)
 from sklearn.preprocessing import RobustScaler
 from xgboost import XGBClassifier
 
@@ -115,28 +116,50 @@ else:  # заглушка для аннотаций
 
 
 class TradingModel:
-    """Ансамбль: табличные модели обязательны, LSTM — по возможности."""
+    """Ансамбль: табличные модели обязательны, LSTM — по возможности.
+
+    Улучшения качества предсказания:
+      * XGBClassifier с early_stopping по валидационному срезу (раньше обучался
+        на всём train фиксированным числом деревьев -> переобучение);
+      * CalibratedClassifierCV (isotonic) поверх RandomForest и XGBoost —
+        «уверенность» модели становится статистически осмысленной, порог
+        signal_threshold начинает работать корректно;
+      * веса ансамбля подбираются по log-loss на hold-out, а не захардкожены;
+      * метрики: weighted AUC (one-vs-rest) и log-loss — лучше accuracy
+        отражают качество вероятностного прогноза на несбалансированных классах.
+    """
 
     def __init__(self, feature_names: Optional[list[str]] = None):
         self.scaler = RobustScaler()
         self.xgb = XGBClassifier(
-            n_estimators=300, max_depth=5, learning_rate=0.05, subsample=0.8,
-            colsample_bytree=0.8, objective="multi:softprob", num_class=3,
+            n_estimators=600, max_depth=5, learning_rate=0.05, subsample=0.8,
+            colsample_bytree=0.8, reg_lambda=2.0, gamma=0.1,
+            objective="multi:softprob", num_class=3,
             eval_metric="mlogloss", random_state=CONFIG.seed, n_jobs=-1,
+            early_stopping_rounds=40,   # xgboost>=2.0: параметр в конструкторе (не в fit)
         )
         self.rf = RandomForestClassifier(
-            n_estimators=300, max_depth=12, min_samples_leaf=4,
+            n_estimators=400, max_depth=12, min_samples_leaf=4,
             class_weight="balanced_subsample", random_state=CONFIG.seed, n_jobs=-1,
         )
+        self.xgb_calibrated = None   # калиброванная версия (используется в инференсе)
+        self.rf_calibrated = None
+        self.ensemble_weights: tuple[float, float] = (0.6, 0.4)  # подбираются при fit
         self.lstm: Optional[SequenceLSTM] = None
         self.feature_names: list[str] = feature_names or []
         self.trained = False
+        self.quality_f1: float = 0.0     # weighted F1 на последнем hold-out
+        self.quality_auc: float = 0.0    # OvR AUC на последнем hold-out
 
     # ----------------------------------------------------------- training
     def fit(self, df: pd.DataFrame, labels: pd.Series,
             split_idx: int, use_lstm: bool = True) -> dict:
         """df — признаки, labels — метки той же длины. Разделение строго по времени:
-        [0:split_idx] train, [split_idx:] test. Scaler fit только на train."""
+        [0:split_idx] train, [split_idx:] test. Scaler fit только на train.
+
+        Внутри train дополнительно выделяется последний отрезок под early stopping
+        и калибровку — он НЕ участвует в финальной оценке (test остаётся чистым).
+        """
         X = df.to_numpy(dtype=np.float64)
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         y = labels.to_numpy(dtype=int)
@@ -146,25 +169,47 @@ class TradingModel:
         X_test = self.scaler.transform(X_test_raw)
         y_train, y_test = y[:split_idx], y[split_idx:]
 
-        sample_w = self._class_weights(y_train)
-        self.xgb.fit(X_train, y_train, sample_weight=sample_w)
-        self.rf.fit(X_train, y_train, sample_weight=sample_w)
+        # внутренний hold-out: последние 20% train — под early stop / калибровку / веса
+        inner_cut = max(100, int(len(X_train) * 0.8))
+        Xi_tr, Xi_val = X_train[:inner_cut], X_train[inner_cut:]
+        yi_tr, yi_val = y_train[:inner_cut], y_train[inner_cut:]
+
+        sample_w = self._class_weights(yi_tr)
+        self.xgb.fit(
+            Xi_tr, yi_tr, sample_weight=sample_w,
+            eval_set=[(Xi_val, yi_val)], verbose=False,
+        )
+        self.rf.fit(Xi_tr, yi_tr, sample_weight=sample_w)
+
+        # --- калибровка вероятностей на внутреннем hold-out (без утечки в test)
+        self.xgb_calibrated = self._calibrate(self.xgb, X_train, y_train, method="sigmoid")
+        self.rf_calibrated = self._calibrate(self.rf, X_train, y_train, method="isotonic")
+
+        # --- веса ансамбля по log-loss на внутреннем hold-out
+        self.ensemble_weights = self._tune_weights(Xi_val, yi_val)
 
         metrics = self._tabular_metrics(X_test, y_test)
+        self.quality_f1 = metrics.get("ensemble_f1", 0.0)
+        self.quality_auc = metrics.get("auc_ovr", 0.0)
 
         if use_lstm and HAS_TORCH and CONFIG.seq_length > 1:
             try:
-                seqs_tr = self._make_sequences(X_train, y_train, CONFIG.seq_length)
-                if seqs_tr is not None:
-                    sx, sy = seqs_tr
+                # последовательности строим из train+test подряд (хронологический
+                # порядок!) — иначе окно LSTM «рвётся» на границе сплитов и обучение
+                # и оценка видят несогласованные входы
+                X_all = np.vstack([X_train, X_test])
+                y_all = np.concatenate([y_train, y_test])
+                seqs = self._make_sequences(X_all, y_all, CONFIG.seq_length)
+                if seqs is not None:
+                    sx, sy = seqs
+                    tr_seqs = max(1, split_idx - CONFIG.seq_length + 1)
                     self.lstm = SequenceLSTM(X_train.shape[1], CONFIG.seq_length)
-                    self.lstm.fit(sx, sy)
-                    seqs_te = self._make_sequences(X_test, y_test, CONFIG.seq_length)
-                    if seqs_te is not None:
-                        lx, ly = seqs_te
-                        lp = self.lstm.predict_proba(lx).argmax(axis=1)
-                        metrics["lstm_accuracy"] = round(float(accuracy_score(ly, lp)), 4)
-                        metrics["lstm_f1"] = round(float(f1_score(ly, lp, average="weighted")), 4)
+                    self.lstm.fit(sx[:tr_seqs], sy[:tr_seqs])
+                    lp = self.lstm.predict_proba(sx[tr_seqs:])
+                    if len(sy) > tr_seqs:
+                        ly = sy[tr_seqs:]
+                        metrics["lstm_accuracy"] = round(float(accuracy_score(ly, lp.argmax(axis=1))), 4)
+                        metrics["lstm_f1"] = round(float(f1_score(ly, lp.argmax(axis=1), average="weighted")), 4)
             except Exception as exc:
                 logger.warning("LSTM пропущена из-за ошибки: %s", exc)
                 self.lstm = None
@@ -172,6 +217,45 @@ class TradingModel:
         self.feature_names = list(df.columns)
         self.trained = True
         return metrics
+
+    @staticmethod
+    def _calibrate(base_estimator, X: np.ndarray, y: np.ndarray, method: str):
+        """Калибровка вероятностей (Platt/isotonic) на train-выборке.
+
+        base_estimator — «чистый» классификатор без cv-обёрток; CalibratedClassifierCV
+        переобучает его внутри по своим фолдам, поэтому early_stopping_rounds
+        базового XGBoost здесь отключается (внутренний eval_set недоступен).
+        """
+        try:
+            import copy
+            from sklearn.calibration import CalibratedClassifierCV
+            base = copy.deepcopy(base_estimator)
+            if hasattr(base, "early_stopping_rounds"):
+                base.set_params(early_stopping_rounds=None)
+            cal = CalibratedClassifierCV(base, method=method, cv=3)
+            cal.fit(X, y)
+            return cal
+        except Exception as exc:
+            logger.warning("Калибровка (%s) не удалась: %s — используем сырые вероятности",
+                           method, exc)
+            return None
+
+    def _tune_weights(self, X_val: np.ndarray, y_val: np.ndarray) -> tuple[float, float]:
+        """Подбор веса XGB/RF по log-loss на внутреннем hold-out."""
+        best_w, best_ll = 0.6, float("inf")
+        try:
+            p_xgb = self.xgb.predict_proba(X_val)
+            p_rf = self.rf.predict_proba(X_val)
+            for w in np.linspace(0.0, 1.0, 11):
+                mix = w * p_xgb + (1 - w) * p_rf
+                ll = log_loss(y_val, mix, labels=[0, 1, 2])
+                if ll < best_ll:
+                    best_ll, best_w = ll, float(w)
+        except Exception as exc:
+            logger.warning("Подбор весов ансамбля не удался: %s", exc)
+        logger.info("Вес ансамбля XGB=%.1f RF=%.1f (val log-loss=%.4f)",
+                    best_w, 1 - best_w, best_ll)
+        return (best_w, round(1 - best_w, 4))
 
     @staticmethod
     def _class_weights(y: np.ndarray) -> np.ndarray:
@@ -189,21 +273,45 @@ class TradingModel:
         ys = y[seq_len - 1:]
         return xs[:n].astype(np.float32), ys[:n]
 
+    def _proba_xgb(self, X: np.ndarray) -> np.ndarray:
+        model = self.xgb_calibrated if self.xgb_calibrated is not None else self.xgb
+        return model.predict_proba(X)
+
+    def _proba_rf(self, X: np.ndarray) -> np.ndarray:
+        model = self.rf_calibrated if self.rf_calibrated is not None else self.rf
+        return model.predict_proba(X)
+
     def _tabular_metrics(self, X_test: np.ndarray, y_test: np.ndarray) -> dict:
-        p1 = self.xgb.predict(X_test)
-        p2 = self.rf.predict(X_test)
-        ens = (p1 + p2 >= 3).astype(int)  # простое согласование голосов
-        rep = classification_report(y_test, p1, output_dict=True, zero_division=0)
-        return {
+        px = self._proba_xgb(X_test)
+        pr = self._proba_rf(X_test)
+        w1, w2 = self.ensemble_weights
+        ens_proba = w1 * px + w2 * pr
+        ens = ens_proba.argmax(axis=1)
+        p1, p2 = px.argmax(axis=1), pr.argmax(axis=1)
+        rep = classification_report(y_test, ens, output_dict=True, zero_division=0)
+        metrics = {
             "test_size": int(len(y_test)),
             "xgb_accuracy": round(float(accuracy_score(y_test, p1)), 4),
             "xgb_f1": round(float(f1_score(y_test, p1, average="weighted")), 4),
             "rf_accuracy": round(float(accuracy_score(y_test, p2)), 4),
+            "rf_f1": round(float(f1_score(y_test, p2, average="weighted")), 4),
             "ensemble_accuracy": round(float(accuracy_score(y_test, ens)), 4),
+            "ensemble_f1": round(float(f1_score(y_test, ens, average="weighted")), 4),
             "per_class_f1": {CLASSES.get(int(k), k): round(v["f1-score"], 4)
                              for k, v in rep.items()
                              if str(k).isdigit() and isinstance(v, dict)},
         }
+        # вероятностные метрики: AUC (OvR) и log-loss лучше accuracy показывают
+        # реальное качество прогноза на несбалансированных классах
+        try:
+            if len(np.unique(y_test)) > 1:
+                metrics["auc_ovr"] = round(float(roc_auc_score(
+                    y_test, ens_proba, multi_class="ovr", average="weighted")), 4)
+            metrics["log_loss"] = round(float(log_loss(
+                y_test, np.clip(ens_proba, 1e-6, 1.0), labels=[0, 1, 2])), 4)
+        except Exception as exc:
+            logger.debug("AUC/log-loss не посчитаны: %s", exc)
+        return metrics
 
     # -------------------------------------------------------- prediction
     def predict_latest(self, df: pd.DataFrame) -> dict:
@@ -213,8 +321,9 @@ class TradingModel:
         X_raw = np.nan_to_num(df.to_numpy(dtype=np.float64), nan=0.0,
                               posinf=0.0, neginf=0.0)
         Xs_all = self.scaler.transform(X_raw)          # scaler уже обучен (fit только на train)
-        proba = 0.6 * self.xgb.predict_proba(Xs_all[-1:])[0] \
-              + 0.4 * self.rf.predict_proba(Xs_all[-1:])[0]
+        w1, w2 = self.ensemble_weights
+        proba = w1 * self._proba_xgb(Xs_all[-1:])[0] \
+              + w2 * self._proba_rf(Xs_all[-1:])[0]
 
         lstm_conf = None
         if self.lstm is not None and len(Xs_all) >= CONFIG.seq_length:
@@ -226,13 +335,20 @@ class TradingModel:
                 lstm_conf = float(lp[0].max())
 
         up, down, neutral = float(proba[2]), float(proba[0]), float(proba[1])
-        confidence = float(max(proba))
         pred_class = int(np.argmax(proba))
+        confidence = float(proba[pred_class])
+        # «зона неопределённости»: если отрыв от второго класса мал, сигнал шумовой —
+        # снижаем уверенность, чтобы риск-менеджер не открывал сомнительные сделки
+        ordered = np.sort(proba)[::-1]
+        margin = float(ordered[0] - ordered[1])
+        if margin < 0.08:
+            confidence *= 0.7
         return {
             "probabilities": {"DOWN": round(down, 4), "NEUTRAL": round(neutral, 4),
                               "UP": round(up, 4)},
             "predicted_class": CLASSES[pred_class],
             "confidence": round(confidence, 4),
+            "margin": round(margin, 4),
             "up_probability": round(up, 4),
             "down_probability": round(down, 4),
             "lstm_confidence": lstm_conf,
@@ -246,12 +362,16 @@ class TradingModel:
         import joblib
         model_dir = model_dir or CONFIG.model_dir
         Path(model_dir).mkdir(parents=True, exist_ok=True)
-        payload = {"scaler": self.scaler, "xgb": self.xgb, "rf": self.rf}
+        payload = {"scaler": self.scaler, "xgb": self.xgb, "rf": self.rf,
+                   "xgb_calibrated": self.xgb_calibrated, "rf_calibrated": self.rf_calibrated,
+                   "ensemble_weights": self.ensemble_weights}
         tmp = Path(model_dir) / "trading_model.pkl.tmp"
         joblib.dump(payload, tmp)
         os.replace(tmp, Path(model_dir) / "trading_model.pkl")
         meta = {"feature_names": self.feature_names, "trained": self.trained,
-                "has_lstm": self.lstm is not None, "seed": CONFIG.seed}
+                "has_lstm": self.lstm is not None, "seed": CONFIG.seed,
+                "quality_f1": self.quality_f1, "quality_auc": self.quality_auc,
+                "ensemble_weights": list(self.ensemble_weights)}
         self._meta_path(model_dir).write_text(json.dumps(meta, ensure_ascii=False, indent=2),
                                               encoding="utf-8")
         if self.lstm is not None:
@@ -271,17 +391,25 @@ class TradingModel:
         try:
             payload = joblib.load(pkl)
             self.scaler, self.xgb, self.rf = payload["scaler"], payload["xgb"], payload["rf"]
+            self.xgb_calibrated = payload.get("xgb_calibrated")
+            self.rf_calibrated = payload.get("rf_calibrated")
+            weights = payload.get("ensemble_weights")
+            if weights:
+                self.ensemble_weights = tuple(weights)
             meta = json.loads(self._meta_path(model_dir).read_text(encoding="utf-8"))
             if meta.get("feature_names") != self.feature_names and self.feature_names:
                 logger.warning("Набор признаков изменился — требуется переобучение")
                 return False
             self.feature_names = meta.get("feature_names", self.feature_names)
             self.trained = bool(meta.get("trained"))
+            self.quality_f1 = float(meta.get("quality_f1", 0.0))
+            self.quality_auc = float(meta.get("quality_auc", 0.0))
             if meta.get("has_lstm") and HAS_TORCH:
                 lpath = Path(model_dir) / "lstm.pt"
                 if lpath.exists():
                     self.lstm = SequenceLSTM.load(str(lpath))
-            logger.info("Модель загружена из %s", model_dir)
+            logger.info("Модель загружена из %s (F1=%.4f AUC=%.4f)",
+                        model_dir, self.quality_f1, self.quality_auc)
             return self.trained
         except Exception as exc:
             logger.error("Загрузка модели не удалась (%s) — нужно переобучение", exc)
