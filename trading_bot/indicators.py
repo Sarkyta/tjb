@@ -172,6 +172,17 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     eff = ret.rolling(20).sum().abs() / ret.abs().rolling(20).sum().replace(0.0, np.nan)
     out["TREND_EFFICIENCY"] = eff
 
+    # v2.3: funding rate (FUTURES_FUNDING колонка от DataFeed, если подключена).
+    # Экстремальный positive funding = перегретый лонг-контент (риск отката),
+    # negative = шорт-контент (риск шорт-сквиза). Даёт модели информацию о позиционировании.
+    if "FUTURES_FUNDING" in df.columns:
+        fr = pd.to_numeric(df["FUTURES_FUNDING"], errors="coerce")
+        out["FUNDING"] = fr.fillna(0.0)
+        out["FUNDING_MA_3"] = fr.rolling(3, min_periods=1).mean().fillna(0.0)
+        # z-score funding относительно собственного распределения (нестационарен по биржам)
+        out["FUNDING_Z"] = ((fr - fr.rolling(50, min_periods=10).mean())
+                            / fr.rolling(50, min_periods=10).std().replace(0.0, np.nan)).fillna(0.0)
+
     # календарные признаки цикличности
     idx = df.index
     if isinstance(idx, pd.DatetimeIndex):

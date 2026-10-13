@@ -106,7 +106,11 @@ class DataFeed:
         sym = normalize_symbol(symbol)
         interval = _INTERVAL_MAP.get(CONFIG.interval, "1h")
         limit = min(int(limit or CONFIG.history_bars), 1000)
-        url = f"{CONFIG.binance_base_url}/api/v3/klines"
+        # v2.3: фьючерсный режим — данные с fapi.binance.com (API v1)
+        if CONFIG.market_mode == "futures":
+            url = f"{CONFIG.binance_futures_base_url}/fapi/v1/klines"
+        else:
+            url = f"{CONFIG.binance_base_url}/api/v3/klines"
 
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -160,6 +164,84 @@ class DataFeed:
             logger.warning("yfinance(%s) ошибка: %s", yahoo_sym, exc)
             return None
 
+    def fetch_bybit(self, symbol: str, limit: Optional[int] = None) -> Optional[pd.DataFrame]:
+        """v2.3: второй источник — Bybit public klines (spot linear). Без ключей."""
+        sym = normalize_symbol(symbol)
+        interval = _INTERVAL_MAP.get(CONFIG.interval, "1h")
+        limit = min(int(limit or CONFIG.history_bars), 1000)
+        try:
+            resp = self.session.get(f"{CONFIG.bybit_base_url}/v5/market/kline",
+                                    params={"category": "linear" if CONFIG.market_mode == "futures"
+                                            else "spot",
+                                            "symbol": sym, "interval": interval, "limit": limit},
+                                    timeout=self.timeout)
+            resp.raise_for_status()
+            rows = resp.json().get("result", {}).get("list", [])
+            if not rows:
+                return None
+            cols = ["start", "Open", "High", "Low", "Close", "Volume", "turnover"]
+            df = pd.DataFrame(list(reversed(rows)), columns=cols)
+            df.index = pd.to_datetime(df["start"].astype("int64"), unit="ms", utc=True)
+            df = df[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+            return clean_ohlcv(df)
+        except Exception as exc:
+            logger.warning("Bybit REST (%s): %s", sym, exc)
+            return None
+
+    # ------------------------------------------------------------- funding
+    def fetch_funding_history(self, symbol: str, days: int = 120) -> Optional[pd.Series]:
+        """v2.3: история funding rate (Binance USDT-M futures, публичный endpoint).
+
+        Funding обновляется каждые 8 часов; серия приводится к барам forward-fill'ом.
+        Используется как признак позиции рынка (перегретый лонг/шорт-контент).
+        """
+        if CONFIG.market_mode != "futures" and not CONFIG.use_funding_features:
+            return None
+        sym = normalize_symbol(symbol)
+        end_ms = int(time.time() * 1000)
+        start_ms = end_ms - days * 86_400_000
+        url = f"{CONFIG.binance_futures_base_url}/fapi/v1/fundingRate"
+        try:
+            all_rows: list = []
+            cur = start_ms
+            while cur < end_ms:
+                resp = self.session.get(url, params={"symbol": sym, "startTime": cur,
+                                                     "endTime": end_ms, "limit": 1000},
+                                        timeout=self.timeout)
+                resp.raise_for_status()
+                rows = resp.json()
+                if not rows:
+                    break
+                all_rows.extend(rows)
+                nxt = int(rows[-1]["fundingTime"]) + 1
+                if nxt <= cur:
+                    break
+                cur = nxt
+                if len(rows) < 1000:
+                    break
+            if not all_rows:
+                return None
+            s = pd.DataFrame(all_rows)
+            idx = pd.to_datetime(s["fundingTime"].astype("int64"), unit="ms", utc=True)
+            series = pd.Series(s["fundingRate"].astype(float).values, index=idx)
+            series = series[~series.index.duplicated(keep="last")].sort_index()
+            return series
+        except Exception as exc:
+            logger.debug("Funding history %s недоступен: %s", sym, exc)
+            return None
+
+    def attach_funding(self, symbol: str, df: pd.DataFrame) -> pd.DataFrame:
+        """Привязывает funding rate к OHLCV-барам (ffill; нейтрально=0 при нет данных)."""
+        if df is None or df.empty or not CONFIG.use_funding_features:
+            return df
+        fr = self.fetch_funding_history(symbol)
+        if fr is None or fr.empty:
+            return df
+        aligned = fr.reindex(df.index, method="ffill").fillna(0.0)
+        out = df.copy()
+        out["FUTURES_FUNDING"] = aligned.values
+        return out
+
     # ------------------------------------------------------------- aggregate
     @staticmethod
     def drop_unclosed(df: pd.DataFrame, interval: Optional[str] = None) -> pd.DataFrame:
@@ -188,18 +270,25 @@ class DataFeed:
         """Основной метод: пытается каждый источник по порядку, затем кэш.
 
         По умолчанию возвращает ТОЛЬКО закрытые свечи (include_unclosed=False).
+        v2.3: каскад Binance REST -> Bybit public -> yfinance -> локальный кэш;
+        к закрытым барам подмешивается funding rate (если включён TB_USE_FUNDING).
         """
         df = self.fetch_binance(symbol)
         source = "binance"
+        if df is None or len(df) < 50:
+            df2 = self.fetch_bybit(symbol)
+            if df2 is not None and len(df2) >= 50:
+                df, source = df2, "bybit"
         if df is None or len(df) < 50:
             df2 = self.fetch_yfinance(symbol)
             if df2 is not None and len(df2) >= 50:
                 df, source = df2, "yfinance"
 
         if df is not None and not df.empty:
-            self._save_cache(symbol, df)
             if not include_unclosed:
                 df = self.drop_unclosed(df)
+            df = self.attach_funding(symbol, df)   # v2.3: funding-признаки
+            self._save_cache(symbol, df)
             logger.info("%s: %d баров получено из %s", normalize_symbol(symbol), len(df), source)
             return df
 
@@ -214,7 +303,9 @@ class DataFeed:
         """Текущая цена через публичный endpoint ticker (без подписи)."""
         try:
             resp = self.session.get(
-                f"{CONFIG.binance_base_url}/api/v3/ticker/price",
+                (f"{CONFIG.binance_futures_base_url}/fapi/v1/ticker/price"
+                 if CONFIG.market_mode == "futures"
+                 else f"{CONFIG.binance_base_url}/api/v3/ticker/price"),
                 params={"symbol": normalize_symbol(symbol)}, timeout=10,
             )
             resp.raise_for_status()

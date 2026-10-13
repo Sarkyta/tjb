@@ -20,6 +20,8 @@ import asyncio
 import contextlib
 import signal
 import sys
+
+import numpy as np
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -101,22 +103,37 @@ class TradingBot:
     # ----------------------------------------------------------- training
     async def ensure_model(self) -> bool:
         if self.model.trained:
-            return True
+            # v2.3: плановое переобучение по возрасту модели — раньше модель, загруженная
+            # с диска, не обновлялась НИКОГДА (feature drift = деградация edge со временем).
+            age = self.model.age_hours()
+            if age is not None and age > CONFIG.retrain_max_age_hours:
+                logger.info("Модель устарела (возраст %.1fч > %dч) — переобучение",
+                            age, CONFIG.retrain_max_age_hours)
+                self.model.trained = False  # falls through into full retrain below
+            else:
+                return True
         primary = normalize_symbol(CONFIG.symbols[0])
         if self.model.load():
             logger.info("Модель загружена из %s", CONFIG.model_dir)
-            return True
-        logger.info("Модель не найдена/несовместима — обучение по %s", primary)
-        loop = asyncio.get_running_loop()
-        metrics = await loop.run_in_executor(
-            None, train_for_symbol, self.feed, self.model, primary, True)
-        if metrics is None:
-            self.bus.emit("error", primary, "Обучение не удалось: нет данных")
-            return False
-        save_metrics(metrics)
-        self.model.save()
-        self.bus.emit("info", primary, "Модель обучена", **{k: v for k, v in metrics.items()
-                                                            if isinstance(v, (int, float))})
+            # если модель слишком старая — не возвращаем True, а доучиваем заново
+            age = self.model.age_hours()
+            if age is not None and age > CONFIG.retrain_max_age_hours:
+                logger.info("Загруженная модель устарела (%.1fч) — переобучение", age)
+                self.model.trained = False
+            else:
+                return True
+        if not self.model.trained:
+            logger.info("Модель не найдена/несовместима — обучение по %s", primary)
+            loop = asyncio.get_running_loop()
+            metrics = await loop.run_in_executor(
+                None, train_for_symbol, self.feed, self.model, primary, True)
+            if metrics is None:
+                self.bus.emit("error", primary, "Обучение не удалось: нет данных")
+                return False
+            save_metrics(metrics)
+            self.model.save()
+            self.bus.emit("info", primary, "Модель обучена", **{k: v for k, v in metrics.items()
+                                                                if isinstance(v, (int, float))})
         return True
 
     def _model_ok_to_trade(self) -> bool:
@@ -172,20 +189,28 @@ class TradingBot:
                 try:
                     opened = datetime.fromisoformat(pos.opened_at)
                     age = (datetime.now(opened.tzinfo) - opened).total_seconds()
-                    if age > max_hold_sec and price <= pos.entry_price:
+                    # time stop симметричен: LONG закрываем при цене <= входа, SHORT — при >=
+                    losing = (price <= pos.entry_price) if pos.side == "LONG" \
+                        else (price >= pos.entry_price)
+                    if age > max_hold_sec and losing:
                         reason = "time_stop"
                 except (ValueError, TypeError):
                     pass  # повреждённый opened_at — не роняем цикл проверок
             if not reason:
                 continue
-            qty_usdt = pos.qty_base * price
+            # закрытие: MARKET базовым объёмом (стопы/тейки требуют гарантии исполнения);
+            # reduceOnly на фьючерсах защищает от случайного обратного открытия
+            exit_side = "SELL" if pos.side == "LONG" else "BUY"
             res: OrderResult = self.exchange.create_order(
-                symbol, "SELL", qty_usdt, price,
-                client_order_id=self._coid(f"exit-{reason}"))
+                symbol, exit_side, pos.qty_base, price, order_type="MARKET",
+                client_order_id=self._coid(symbol, f"exit-{reason}"),
+                quantity_is_base=True,
+                reduce_only=(CONFIG.market_mode == "futures"))
             if res.filled:
                 trade = self.risk.close_position(symbol, res.price or price, res.fee,
                                                  reason, now_iso())
                 self.risk.save_state()
+                self._sync_live_balance()
                 self.bus.emit("position_close", symbol, f"Выход: {reason}",
                               exit_price=res.price, pnl=round(trade["pnl"], 2), reason=reason)
             else:
@@ -227,7 +252,18 @@ class TradingBot:
             return
         loop = asyncio.get_running_loop()
         try:
-            sig = await loop.run_in_executor(None, self.model.predict_latest, feats)
+            # v2.3: явная передача фич — если набор признаков на диске отличается от
+            # текущего (например, добавился FUNDING), predict не получит лишние колонки;
+            # внутри predict_latest происходит сверка с self.feature_names
+            feats_aligned = feats
+            if self.model.feature_names:
+                missing = [c for c in self.model.feature_names if c not in feats.columns]
+                if missing:
+                    logger.info("%s: у модели нет части фич (%s) — пропуск инференса",
+                                sym, missing[:3])
+                    return
+                feats_aligned = feats[self.model.feature_names]
+            sig = await loop.run_in_executor(None, self.model.predict_latest, feats_aligned)
         except Exception as exc:
             logger.exception("Ошибка инференса %s: %s", sym, exc)
             self.bus.emit("error", sym, f"Ошибка модели: {exc}")
@@ -245,10 +281,36 @@ class TradingBot:
                         "(F1=%.4f, WF F1=%s)", sym, sig["predicted_class"],
                         self.model.quality_f1, self.model.quality_wf_f1)
             return
+        # v2.3: гейт «отрыва классов» — если top1 и top2 вероятности близки, сигнал
+        # шумовой даже при формально высокой уверенности (раньше margin только
+        # понижал confidence внутри модели, но отдельного запрета не было)
+        margin = float(sig.get("margin", 1.0))
+        if margin < CONFIG.min_margin_to_trade:
+            logger.info("%s: сигнал %s пропущен — margin %.3f < %.3f (шумовое предсказание)",
+                        sym, sig["predicted_class"], margin, CONFIG.min_margin_to_trade)
+            return
         # cooldown после убыточных сделок — защита от «тильта»/серии шумовых выходов
         if self.risk.in_cooldown():
             logger.info("%s: сигнал пропущен — активен кулдаун после убытка", sym)
             return
+
+        # --- v2.3 funding-фильтр: экстремальный funding = толпа уже в одной стороне ---
+        # Сильный положительный funding (лонги переплатили) против нового LONG и наоборот;
+        # это прокси перегретости позиции рынка, полезный именно на фьючерсах.
+        if CONFIG.funding_filter:
+            try:
+                fr = float(feats["FUNDING"].iloc[-1]) if "FUNDING" in feats.columns else None
+            except (ValueError, IndexError):
+                fr = None
+            if fr is not None and np.isfinite(fr):
+                if sig["predicted_class"] == "UP" and fr > CONFIG.funding_extreme:
+                    logger.info("%s: LONG пропущен — экстремальный funding %.4f%%/8h "
+                                "(перегретый лонг-толпой рынок)", sym, fr * 100)
+                    return
+                if sig["predicted_class"] == "DOWN" and fr < -CONFIG.funding_extreme:
+                    logger.info("%s: SHORT пропущен — funding %.4f%%/8h (шорты уже "
+                                "давят рынок, момент плохой)", sym, fr * 100)
+                    return
 
         # --- фильтр режима рынка (v2.1): long-only стратегия убыточна во флэте ---
         # ADX ниже порога = рынок без тренда, статистика UP-сигналов там ~= подбрасыванию
@@ -271,11 +333,17 @@ class TradingBot:
             return
 
         # выход по сигналу, если модель развернулась против позиции
-        if sym in self.risk.positions and sig["predicted_class"] == "DOWN" \
-                and sig["confidence"] >= CONFIG.signal_threshold:
-            qty_usdt = self.risk.positions[sym].qty_base * price
-            res = self.exchange.create_order(sym, "SELL", qty_usdt, price,
-                                             client_order_id=self._coid(sym, "reverse"))
+        pos = self.risk.positions.get(sym)
+        if pos is not None and sig["confidence"] >= CONFIG.signal_threshold \
+                and margin >= CONFIG.min_margin_to_trade \
+                and ((pos.side == "LONG" and sig["predicted_class"] == "DOWN")
+                     or (pos.side == "SHORT" and sig["predicted_class"] == "UP")):
+            qty_base = pos.qty_base
+            res = self.exchange.create_order(sym, "SELL" if pos.side == "LONG" else "BUY",
+                                             qty_base, price, order_type="MARKET",
+                                             client_order_id=self._coid(sym, "reverse"),
+                                             quantity_is_base=True,
+                                             reduce_only=(CONFIG.market_mode == "futures"))
             if res.filled:
                 trade = self.risk.close_position(sym, res.price or price, res.fee,
                                                  "signal_reverse", now_iso())
@@ -286,7 +354,14 @@ class TradingBot:
                               reason="signal_reverse")
             return
 
-        if sig["predicted_class"] != "UP" or sig["confidence"] < CONFIG.signal_threshold:
+        # --- v2.3: выбор стороны сделки (long/short) ---
+        side = None
+        if sig["predicted_class"] == "UP" and sig["confidence"] >= CONFIG.signal_threshold:
+            side = "LONG"
+        elif sig["predicted_class"] == "DOWN" and sig["confidence"] >= CONFIG.signal_threshold \
+                and CONFIG.shorting_allowed:
+            side = "SHORT"
+        if side is None or sym in self.risk.positions:
             return
 
         # --- фильтр «минимальное преимущество над издержками» (v2.1 флаг, реализован в v2.2) ---
@@ -295,30 +370,36 @@ class TradingBot:
         # Ожидаемое движение оцениваем через риск-цель: take_profit - entry = RR * ATR-стоп.
         if CONFIG.min_edge_over_costs:
             costs_pct = 2 * CONFIG.taker_fee + CONFIG.slippage
-            stop_dist = abs(price - (price - CONFIG.atr_stop_mult * atr_val))
+            stop_dist = CONFIG.atr_stop_mult * atr_val
             expected_move_pct = (CONFIG.take_profit_rr * stop_dist) / price if price > 0 else 0.0
             if expected_move_pct < 2.0 * costs_pct:
-                logger.info("%s: сигнал UP пропущен — ожидаемое движение %.3f%% не "
+                logger.info("%s: сигнал %s пропущен — ожидаемое движение %.3f%% не "
                             "перекрывает издержки round-trip %.3f%% (нужно >= %.3f%%)",
-                            sym, expected_move_pct * 100, costs_pct * 100, 2 * costs_pct * 100)
+                            sym, side, expected_move_pct * 100, costs_pct * 100, 2 * costs_pct * 100)
                 return
 
-        params = self.risk.position_params(sym, price, atr_val, sig["confidence"])
+        params = self.risk.position_params(sym, price, atr_val, sig["confidence"], side=side)
         if params is None:
             return
-        res = self.exchange.create_order(sym, "BUY", params["qty_usdt"], price,
-                                         client_order_id=self._coid(sym, "entry"))
-        self.bus.emit("order", sym, f"{'LIVE' if self.exchange.live else 'PAPER'} BUY",
-                      side="BUY", qty_usdt=params["qty_usdt"], status=res.status,
-                      confidence=sig["confidence"])
+        # исполнение: LIMIT (GTC, c таймаутом и fallback на MARKET — внутри ExchangeClient)
+        # или MARKET; для шорта вход = SELL базовым объёмом
+        entry_side = "BUY" if side == "LONG" else "SELL"
+        otype = CONFIG.order_type if CONFIG.order_type in ("LIMIT", "MARKET") else "MARKET"
+        base_qty = params["qty_usdt"] / price if price > 0 else 0.0
+        res = self.exchange.create_order(sym, entry_side, base_qty, price, order_type=otype,
+                                         client_order_id=self._coid(sym, "entry"),
+                                         quantity_is_base=True)
+        self.bus.emit("order", sym, f"{'LIVE' if self.exchange.live else 'PAPER'} {entry_side} {otype}",
+                      side=entry_side, qty_usdt=params["qty_usdt"], status=res.status,
+                      confidence=sig["confidence"], order_type=otype)
         if res.filled:
             self.risk.open_position(sym, params, res.price or price, res.raw.get("base_qty",
-                                          params["qty_usdt"] / (res.price or price)),
+                                          res.executed_qty or base_qty),
                                     res.fee, now_iso())
             self.risk.save_state()
             self._sync_live_balance()
             self.bus.emit("position_open", sym, "Позиция открыта",
-                          side="LONG", entry_price=res.price, qty_usdt=params["qty_usdt"],
+                          side=side, entry_price=res.price, qty_usdt=params["qty_usdt"],
                           stop_loss=params["stop_loss"], take_profit=params["take_profit"],
                           confidence=sig["confidence"])
 

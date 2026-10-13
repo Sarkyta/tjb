@@ -34,26 +34,35 @@ STATE_FILE = "risk_state.json"   # в CONFIG.data_dir — восстановле
 @dataclass
 class Position:
     symbol: str
-    side: str                    # LONG (spot: купили базовый актив)
+    side: str                    # LONG | SHORT (short только на фьючерсах)
     entry_price: float
     qty_base: float              # количество базовой монеты
-    qty_usdt: float              # вложенная сумма
+    qty_usdt: float              # вложенная сумма (номинал)
     stop_loss: float
     take_profit: float
-    highest_price: float = field(default=0.0)
+    highest_price: float = field(default=0.0)   # лонг: max; шорт: не используется
+    lowest_price: float = field(default=0.0)    # v2.3: шорт: min (для трейлинга шорта)
     opened_at: str = ""
     fee_paid: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.side == "SHORT" and not self.lowest_price:
+            self.lowest_price = self.entry_price
+
+    def direction(self) -> int:
+        return 1 if self.side == "LONG" else -1
 
     def unrealized_pnl(self, price: float) -> float:
         # комиссии выхода ещё не было — вычитаем входную и оценку выходной,
         # чтобы «плавающий» PnL был нетто (как при реальном закрытии)
         exit_fee = price * self.qty_base * CONFIG.taker_fee
-        return (price - self.entry_price) * self.qty_base - self.fee_paid - exit_fee
+        gross = (price - self.entry_price) * self.qty_base * self.direction()
+        return gross - self.fee_paid - exit_fee
 
     def breakeven_exit(self) -> float:
         """Цена, при которой сделка выходит в ноль с учётом комиссий обеих ног."""
         total_costs = self.fee_paid + self.qty_base * self.entry_price * CONFIG.taker_fee
-        return self.entry_price + total_costs / max(self.qty_base, 1e-12)
+        return self.entry_price + self.direction() * total_costs / max(self.qty_base, 1e-12)
 
 
 class RiskManager:
@@ -129,8 +138,13 @@ class RiskManager:
 
     # ------------------------------------------------------------ sizing
     def position_params(self, symbol: str, price: float, atr_value: float,
-                        confidence: float) -> Optional[dict]:
-        """Возвращает расчёт позиции или None, если риск-правила запрещают сделку."""
+                        confidence: float, side: str = "LONG") -> Optional[dict]:
+        """Возвращает расчёт позиции или None, если риск-правила запрещают сделку.
+
+        v2.3: параметр side (LONG|SHORT). SHORT разрешён только на фьючерсах
+        (CONFIG.market_mode == futures и TB_ALLOW_SHORT=true) — spot-шорт физически
+        невозможен.
+        """
         ok, reason = self.can_open()
         if not ok:
             logger.info("Сделка %s запрещена риск-менеджером: %s", symbol, reason)
@@ -140,6 +154,11 @@ class RiskManager:
             return None
         if symbol in self.positions:
             logger.info("Позиция по %s уже открыта — пропуск", symbol)
+            return None
+        side = side.upper()
+        if side == "SHORT" and not CONFIG.shorting_allowed:
+            logger.info("SHORT %s отклонён: шортирование недоступно "
+                        "(нужен TB_MARKET_MODE=futures + TB_ALLOW_SHORT=true)", symbol)
             return None
 
         stop_distance = CONFIG.atr_stop_mult * atr_value
@@ -162,11 +181,13 @@ class RiskManager:
             logger.info("Слишком малая позиция по %s (%.2f USDT) — пропуск", symbol, qty_usdt)
             return None
 
+        d = 1 if side == "LONG" else -1
         return {
             "symbol": symbol,
+            "side": side,
             "qty_usdt": round(qty_usdt, 2),
-            "stop_loss": round(price - stop_distance, 8),
-            "take_profit": round(price + CONFIG.take_profit_rr * stop_distance, 8),
+            "stop_loss": round(price - d * stop_distance, 8),
+            "take_profit": round(price + d * CONFIG.take_profit_rr * stop_distance, 8),
             "risk_amount": round(risk_amount, 2),
             "stop_pct": round(stop_pct, 6),
         }
@@ -174,15 +195,17 @@ class RiskManager:
     # ------------------------------------------------------- bookkeeping
     def open_position(self, symbol: str, params: dict, exec_price: float,
                       qty_base: float, fee: float, opened_at: str) -> Position:
+        side = str(params.get("side", "LONG")).upper()
         pos = Position(
-            symbol=symbol, side="LONG",
+            symbol=symbol, side=side,
             entry_price=exec_price, qty_base=qty_base, qty_usdt=params["qty_usdt"],
             stop_loss=params["stop_loss"], take_profit=params["take_profit"],
-            highest_price=exec_price, opened_at=opened_at, fee_paid=fee,
+            highest_price=exec_price, lowest_price=exec_price,
+            opened_at=opened_at, fee_paid=fee,
         )
         self.positions[symbol] = pos
-        logger.info("Открыта позиция %s: entry=%.2f qty=%.6f SL=%.2f TP=%.2f",
-                    symbol, exec_price, qty_base, pos.stop_loss, pos.take_profit)
+        logger.info("Открыта позиция %s (%s): entry=%.2f qty=%.6f SL=%.2f TP=%.2f",
+                    symbol, side, exec_price, qty_base, pos.stop_loss, pos.take_profit)
         return pos
 
     def update_and_check_exit(self, symbol: str, price: float,
@@ -197,22 +220,35 @@ class RiskManager:
         pos = self.positions.get(symbol)
         if pos is None:
             return None
-        pos.highest_price = max(pos.highest_price, price)
         costs_pct = 2 * CONFIG.taker_fee + CONFIG.slippage
-        if CONFIG.trailing_stop and atr_value:
-            new_sl = pos.highest_price - CONFIG.trailing_atr_mult * atr_value
-            # трейлинг никогда не опускается ниже безубытка после достаточного движения
-            breakeven = pos.breakeven_exit()
-            if pos.highest_price >= breakeven + atr_value:
-                new_sl = max(new_sl, breakeven)
-            if new_sl > pos.stop_loss:
-                pos.stop_loss = round(new_sl, 8)
-        if price <= pos.stop_loss:
-            return "stop_loss"
-        # тейк-профит сдвинут на величину издержек: выход только если реально в плюсе
-        effective_tp = pos.take_profit * (1 + costs_pct)
-        if price >= effective_tp:
-            return "take_profit"
+        breakeven = pos.breakeven_exit()
+        if pos.side == "LONG":
+            pos.highest_price = max(pos.highest_price, price)
+            if CONFIG.trailing_stop and atr_value:
+                new_sl = pos.highest_price - CONFIG.trailing_atr_mult * atr_value
+                # трейлинг никогда не опускается ниже безубытка после достаточного движения
+                if pos.highest_price >= breakeven + atr_value:
+                    new_sl = max(new_sl, breakeven)
+                if new_sl > pos.stop_loss:
+                    pos.stop_loss = round(new_sl, 8)
+            if price <= pos.stop_loss:
+                return "stop_loss"
+            # тейк-профит сдвинут на величину издержек: выход только если реально в плюсе
+            if price >= pos.take_profit * (1 + costs_pct):
+                return "take_profit"
+        else:
+            # v2.3 SHORT: экстремум — минимум цены, стоп опускается сверху вниз
+            pos.lowest_price = min(pos.lowest_price or price, price)
+            if CONFIG.trailing_stop and atr_value:
+                new_sl = pos.lowest_price + CONFIG.trailing_atr_mult * atr_value
+                if pos.lowest_price <= breakeven - atr_value:
+                    new_sl = min(new_sl, breakeven)
+                if new_sl < pos.stop_loss:
+                    pos.stop_loss = round(new_sl, 8)
+            if price >= pos.stop_loss:
+                return "stop_loss"
+            if price <= pos.take_profit * (1 - costs_pct):
+                return "take_profit"
         return None
 
     def close_position(self, symbol: str, exec_price: float, fee: float,
@@ -220,7 +256,7 @@ class RiskManager:
         pos = self.positions.pop(symbol, None)
         if pos is None:
             raise KeyError(f"Нет открытой позиции по {symbol}")
-        gross = (exec_price - pos.entry_price) * pos.qty_base
+        gross = (exec_price - pos.entry_price) * pos.qty_base * pos.direction()
         total_fee = fee + pos.fee_paid
         pnl = gross - total_fee
         # КРИТИЧЕСКОЕ ИСПРАВЛЕНИЕ: баланс восстанавливается ровно на PnL.
@@ -232,7 +268,7 @@ class RiskManager:
         self._roll_day()
         self.daily_pnl += pnl
         trade = {
-            "symbol": symbol, "entry": pos.entry_price, "exit": exec_price,
+            "symbol": symbol, "side": pos.side, "entry": pos.entry_price, "exit": exec_price,
             "qty_base": pos.qty_base, "gross": gross, "fees": total_fee, "pnl": pnl,
             "reason": reason, "opened_at": pos.opened_at, "closed_at": closed_at,
         }
@@ -317,12 +353,16 @@ class RiskManager:
             self.cooldown_remaining = int(data.get("cooldown_remaining", 0))
             positions = {}
             for raw in data["positions"]:
-                p = Position(**raw)
+                # совместимость со старым форматом без новых полей (lowest_price)
+                known = {f for f in Position.__dataclass_fields__}
+                p = Position(**{k: v for k, v in raw.items() if k in known})
                 # ИСПРАВЛЕНИЕ (v2.2): в старом формате highest_price мог отсутствовать
                 # (default 0.0) — первый трейлинг-шаг завышал new_sl от нуля и
-                # занижал стоп. Гарантируем highest_price >= entry_price.
+                # занижал стоп. Гарантируем экстремумы >= / <= entry_price.
                 if not p.highest_price or p.highest_price < p.entry_price:
                     p.highest_price = p.entry_price
+                if p.side == "SHORT" and (not p.lowest_price or p.lowest_price > p.entry_price):
+                    p.lowest_price = p.entry_price
                 positions[p.symbol] = p
             self.positions = positions
             self.closed_trades = list(data.get("closed_trades", []))
