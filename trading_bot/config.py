@@ -101,6 +101,10 @@ class Config:
     taker_fee: float = _env_float("TB_TAKER_FEE", 0.001)      # комиссия Binance spot
     slippage: float = _env_float("TB_SLIPPAGE", 0.0005)
     min_notional_usdt: float = _env_float("TB_MIN_NOTIONAL", 10.0)  # minNotional Binance spot
+    # суммарная экспозиция всех открытых позиций (доля капитала) — лимит концентрации
+    max_total_exposure: float = _env_float("TB_MAX_TOTAL_EXPOSURE", 0.6)
+    # live: запрашивать реальный баланс биржи при старте и после каждой сделки
+    sync_live_balance: bool = _env_bool("TB_SYNC_LIVE_BALANCE", True)
 
     # --- Фильтры качества входа (v2.1) ------------------------------------------
     # Порог уверенности должен перекрывать издержки round-trip: сигнал с ожидаемым

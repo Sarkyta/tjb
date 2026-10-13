@@ -71,6 +71,8 @@ class ExchangeClient:
         # с неверным округлением объёма/цены.
         self._filters: dict[str, dict[str, float]] = {}
         self._filters_ts: float = 0.0
+        # идемпотентность live/paper ордеров: уже отправленные clientOrderId сессии
+        self._sent_coids: set[str] = set()
         logger.info("ExchangeClient инициализирован: режим=%s, биржа=%s",
                     "LIVE" if self.live else "PAPER", self.exchange)
 
@@ -107,10 +109,19 @@ class ExchangeClient:
             return defaults
 
     def round_step(self, value: float, step: float) -> float:
-        """Округление вниз до шага лота (требование Binance)."""
+        """Округление вниз до шага лота (требование Binance).
+
+        ИСПРАВЛЕНИЕ (v2.2): `int(value/step + 1e-9) * step` возвращал float-артефакты
+        вида 0.7000000000000001 для (0.7, 0.001) — Binance отклоняет такие qty
+        (ошибки -1111/-1013 «not multiple of stepSize»). Теперь результат
+        дополнительно округляется до числа знаков stepSize.
+        """
         if step <= 0:
             return value
-        return int(value / step + 1e-9) * step
+        import math
+        n_steps = int(value / step + 1e-9)
+        prec = int(round(-math.log10(step))) if step < 1 else 0
+        return round(n_steps * step, min(prec, 12))
 
     # ------------------------------------------------------------- signing
     def _sign(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -183,10 +194,22 @@ class ExchangeClient:
             return OrderResult("-", symbol_norm, side, order_type, quantity, 0, None, "REJECTED",
                                raw={"reason": f"below minNotional {filters}"})
 
+        # идемпотентность: если ордер с таким clientOrderId уже отправлялся в этой
+        # сессии — не дублируем запрос (защита от ретраев после таймаута сети)
+        if client_order_id and client_order_id in self._sent_coids:
+            logger.warning("Ордер %s уже отправлен — повтор подавлен (идемпотентность)",
+                           client_order_id)
+            return OrderResult(client_order_id, symbol_norm, side, order_type, quantity, 0,
+                               None, "REJECTED", raw={"reason": "duplicate clientOrderId"})
+
         if self.live:
-            return self._live_order(symbol_norm, side, quantity, order_type, client_order_id)
-        return self._paper_order(symbol_norm, side, quantity, ref_price, order_type,
-                                 client_order_id)
+            res = self._live_order(symbol_norm, side, quantity, order_type, client_order_id)
+        else:
+            res = self._paper_order(symbol_norm, side, quantity, ref_price, order_type,
+                                    client_order_id)
+        if client_order_id:
+            self._sent_coids.add(client_order_id)
+        return res
 
     def _live_order(self, symbol: str, side: str, quantity: float, order_type: str,
                     client_order_id: Optional[str] = None) -> OrderResult:

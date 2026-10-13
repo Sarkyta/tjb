@@ -81,6 +81,23 @@ class TradingBot:
             price = self.exchange.get_price(symbol)
         return price
 
+    def _sync_live_balance(self) -> None:
+        """Live-режим: подтянуть фактический баланс USDT с биржи в риск-менеджер.
+
+        ИСПРАВЛЕНИЕ (v2.2): раньше сайзинг в live считался от вымышленного
+        paper_balance (CONFIG.paper_balance); get_account_balance() существовал,
+        но не вызывался. Теперь после каждого исполнения (и при старте) баланс
+        синхронизируется с реальным счётом.
+        """
+        if not (self.exchange.live and CONFIG.sync_live_balance):
+            return
+        try:
+            bal = self.exchange.get_account_balance()
+            if bal is not None and bal >= 0:
+                self.risk.set_balance(bal)
+        except Exception as exc:
+            logger.warning("Не удалось синхронизировать live-баланс: %s", exc)
+
     # ----------------------------------------------------------- training
     async def ensure_model(self) -> bool:
         if self.model.trained:
@@ -105,26 +122,32 @@ class TradingBot:
     def _model_ok_to_trade(self) -> bool:
         """Запрет торговли слабой моделью: качество ниже порога = шум, а не сигнал.
 
-        ИСПРАВЛЕНИЕ (v2.1): раньше допускался только одиночный hold-out F1 —
-        одна неудачная временная выборка давала ложное «разрешение» или ложный
-        запрет. Теперь приоритет у walk-forward среднего F1 (если он посчитан),
-        как устойчивой оценке «из будущего».
+        ИСПРАВЛЕНИЕ (v2.2, критическое): раньше условие `if gate_f1 and gate_f1 < порог`
+        при gate_f1 == 0.0 (метрики не посчитаны / повреждён meta.json) давало bad=False —
+        модель БЕЗ подтверждённого качества допускалась к торговле. Теперь отсутствие
+        или нулевые метрики однозначно блокируют торговлю.
+
+        Приоритет у walk-forward среднего F1 (если он посчитан), как устойчивой оценке
+        «из будущего»; одиночный hold-out F1 — только fallback.
         """
         f1 = self.model.quality_f1
         wf_f1 = self.model.quality_wf_f1
+        auc = self.model.quality_auc
         gate_f1 = wf_f1 if wf_f1 and wf_f1 > 0 else f1
         bad = False
-        if gate_f1 and gate_f1 < CONFIG.min_f1_to_trade:
+        # метрика отсутствует/не посчитана = торговать нельзя (а не «разрешено»)
+        if not gate_f1 or gate_f1 <= 0 or gate_f1 < CONFIG.min_f1_to_trade:
             bad = True
-        # AUC ~0.5 означает отсутствие различимости классов даже у вероятностей
-        if self.model.quality_auc and self.model.quality_auc < 0.52:
+        # AUC ~0.5 означает отсутствие различимости классов даже у вероятностей;
+        # отсутствующая AUC также трактуется как «качество не подтверждено»
+        if not auc or auc <= 0 or auc < 0.52:
             bad = True
         if bad and not self._model_gate_logged:
             # emit ровно один раз на эпизод блокировки (EventBus пишет в JSONL и шлёт
             # webhook — раньше это повторялось КАЖДЫЙ цикл по каждому символу)
             self.bus.emit("warning", "",
-                          f"Торговля заблокирована: качество модели ниже порога "
-                          f"(F1={f1:.4f}, WF F1={wf_f1}, AUC={self.model.quality_auc:.4f}; "
+                          f"Торговля заблокирована: качество модели ниже порога или "
+                          f"не подтверждено (F1={f1:.4f}, WF F1={wf_f1}, AUC={auc:.4f}; "
                           f"минимум {CONFIG.min_f1_to_trade}). Требуется переобучение.")
             self._model_gate_logged = True
         elif not bad:
@@ -170,10 +193,18 @@ class TradingBot:
                               status=res.status)
 
     # ------------------------------------------------------------ idempotency
-    def _coid(self, tag: str) -> str:
-        """Уникальный идемпотентный clientOrderId: цикл+символ+тег+время."""
-        import uuid
-        return f"tb{self.loop_count:06d}-{tag}-{uuid.uuid4().hex[:8]}"
+    def _coid(self, symbol: str, action: str) -> str:
+        """Детерминированный идемпотентный clientOrderId.
+
+        ИСПРАВЛЕНИЕ (v2.2): раньше сюда подмешивался uuid — при ретрае того же
+        логического ордера генерировался НОВЫЙ id и биржа не распознавала дубль
+        (идемпотентность была фиктивной). Теперь id = hash(цикл, символ, действие):
+        повторная отправка одного и того же ордера имеет тот же newClientOrderId.
+        """
+        import hashlib
+        key = f"tb{self.loop_count:06d}-{symbol}-{action}".encode()
+        digest = hashlib.sha1(key).hexdigest()[:16]
+        return f"tb-{symbol[:12].lower()}-{action[:8]}-{digest}"  # <=36 символов
 
     # ------------------------------------------------------------ signals
     async def process_symbol(self, symbol: str) -> None:
@@ -244,11 +275,12 @@ class TradingBot:
                 and sig["confidence"] >= CONFIG.signal_threshold:
             qty_usdt = self.risk.positions[sym].qty_base * price
             res = self.exchange.create_order(sym, "SELL", qty_usdt, price,
-                                             client_order_id=self._coid("reverse"))
+                                             client_order_id=self._coid(sym, "reverse"))
             if res.filled:
                 trade = self.risk.close_position(sym, res.price or price, res.fee,
                                                  "signal_reverse", now_iso())
                 self.risk.save_state()
+                self._sync_live_balance()
                 self.bus.emit("position_close", sym, "Закрыто по обратному сигналу",
                               exit_price=res.price, pnl=round(trade["pnl"], 2),
                               reason="signal_reverse")
@@ -257,11 +289,25 @@ class TradingBot:
         if sig["predicted_class"] != "UP" or sig["confidence"] < CONFIG.signal_threshold:
             return
 
+        # --- фильтр «минимальное преимущество над издержками» (v2.1 флаг, реализован в v2.2) ---
+        # Сигнал должен перекрывать round-trip издержки (2*taker + slippage) с запасом,
+        # иначе сделка гарантированно уходит в минус ещё до рыночного шума.
+        # Ожидаемое движение оцениваем через риск-цель: take_profit - entry = RR * ATR-стоп.
+        if CONFIG.min_edge_over_costs:
+            costs_pct = 2 * CONFIG.taker_fee + CONFIG.slippage
+            stop_dist = abs(price - (price - CONFIG.atr_stop_mult * atr_val))
+            expected_move_pct = (CONFIG.take_profit_rr * stop_dist) / price if price > 0 else 0.0
+            if expected_move_pct < 2.0 * costs_pct:
+                logger.info("%s: сигнал UP пропущен — ожидаемое движение %.3f%% не "
+                            "перекрывает издержки round-trip %.3f%% (нужно >= %.3f%%)",
+                            sym, expected_move_pct * 100, costs_pct * 100, 2 * costs_pct * 100)
+                return
+
         params = self.risk.position_params(sym, price, atr_val, sig["confidence"])
         if params is None:
             return
         res = self.exchange.create_order(sym, "BUY", params["qty_usdt"], price,
-                                         client_order_id=self._coid("entry"))
+                                         client_order_id=self._coid(sym, "entry"))
         self.bus.emit("order", sym, f"{'LIVE' if self.exchange.live else 'PAPER'} BUY",
                       side="BUY", qty_usdt=params["qty_usdt"], status=res.status,
                       confidence=sig["confidence"])
@@ -270,6 +316,7 @@ class TradingBot:
                                           params["qty_usdt"] / (res.price or price)),
                                     res.fee, now_iso())
             self.risk.save_state()
+            self._sync_live_balance()
             self.bus.emit("position_open", sym, "Позиция открыта",
                           side="LONG", entry_price=res.price, qty_usdt=params["qty_usdt"],
                           stop_loss=params["stop_loss"], take_profit=params["take_profit"],
@@ -294,6 +341,8 @@ class TradingBot:
                     stats["trades"], stats["win_rate"], stats["total_pnl"], stats["balance"])
 
     async def run_forever(self) -> None:
+        # live: стартуем с реального баланса биржи, а не с paper-константы (v2.2)
+        self._sync_live_balance()
         if self.stream is not None and CONFIG.use_websocket:
             with contextlib.suppress(Exception):
                 await self.stream.start()

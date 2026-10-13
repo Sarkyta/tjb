@@ -27,15 +27,22 @@ LABEL_THRESHOLD = CONFIG.label_threshold
 
 
 def build_dataset(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """Возвращает (признаки, метки) с обрезанным хвостом под метку."""
+    """Возвращает (признаки, метки) с обрезанным хвостом под метку.
+
+    ИСПРАВЛЕНИЕ (v2.2): строки с НЕИЗВЕСТНОЙ меткой (NaN — будущее за границей
+    данных) полностью исключаются из обучения. Раньше им ставилась метка NEUTRAL,
+    и класс 1 раздувался «неизвестностью» (см. indicators.make_labels).
+    """
     feats = build_features(df)
     labels = make_labels(df, horizon=HORIZON, threshold=LABEL_THRESHOLD)
     # хвост из HORIZON баров не имеет корректной метки -> отбрасываем
     usable = len(feats) - HORIZON
+    if usable <= 0:
+        return feats.iloc[:0], labels.iloc[:0]
     feats = feats.iloc[:usable]
     labels = labels.iloc[:usable]
-    mask = np.isfinite(feats.to_numpy(dtype=np.float64)).all(axis=1)
-    return feats[mask], labels[mask]
+    mask = np.isfinite(feats.to_numpy(dtype=np.float64)).all(axis=1) & labels.notna().to_numpy()
+    return feats[mask], labels[mask].astype(int)
 
 
 def walk_forward_validate(X: pd.DataFrame, y: pd.Series, n_splits: int) -> dict:

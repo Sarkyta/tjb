@@ -76,6 +76,28 @@ class RiskManager:
             self.start_of_day = today
             self.daily_pnl = 0.0
 
+    def set_balance(self, balance: float) -> None:
+        """Внешняя синхронизация баланса (live: реальные средства с биржи).
+
+        ИСПРАВЛЕНИЕ (v2.2): раньше RiskManager в live-режиме жил с вымышленным
+        paper-балансом (CONFIG.paper_balance), и сайзинг risk_per_trade × balance
+        считался от него. Теперь бот при старте и после каждой сделки подтягивает
+        фактический баланс USDT через ExchangeClient.get_account_balance().
+        """
+        balance = float(balance)
+        if balance < 0:
+            logger.warning("set_balance(%0.2f) — отрицательный баланс проигнорирован", balance)
+            return
+        if abs(balance - self.balance) > 1e-9:
+            logger.info("Баланс риск-менеджера синхронизирован: %.2f -> %.2f",
+                        self.balance, balance)
+        self.balance = balance
+        if self.starting_balance <= 0:
+            self.starting_balance = balance
+
+    def total_exposure_usdt(self) -> float:
+        return sum(p.qty_usdt for p in self.positions.values())
+
     def in_cooldown(self) -> bool:
         """True, если после серии убытков действует пауза перед новыми входами."""
         if self.cooldown_remaining > 0:
@@ -93,6 +115,13 @@ class RiskManager:
             return False, f"кулдаун после серии убытков ({self.cooldown_remaining} циклов)"
         if len(self.positions) >= CONFIG.max_open_positions:
             return False, f"достигнут максимум открытых позиций ({CONFIG.max_open_positions})"
+        # лимит суммарной экспозиции (v2.2): BTC/ETH высокоскоррелированы —
+        # 3 позиции по 20% капитала это фактически одна ставка на ~60% рынка
+        exposure = self.total_exposure_usdt()
+        max_exposure = self.balance * CONFIG.max_total_exposure
+        if exposure >= max_exposure:
+            return False, (f"суммарная экспозиция исчерпана "
+                           f"({exposure:.2f} >= {max_exposure:.2f} USDT)")
         max_loss = self.balance * CONFIG.max_daily_loss
         if self.daily_pnl <= -max_loss:
             return False, f"дневной лимит убытков исчерпан ({self.daily_pnl:.2f})"
@@ -126,6 +155,9 @@ class RiskManager:
                         self.consecutive_losses)
         qty_usdt = risk_amount / stop_pct
         qty_usdt = min(qty_usdt, self.balance * 0.5)  # не более половины капитала на сделку
+        # вписываемся в лимит суммарной экспозиции (v2.2)
+        room = max(0.0, self.balance * CONFIG.max_total_exposure - self.total_exposure_usdt())
+        qty_usdt = min(qty_usdt, room)
         if qty_usdt < CONFIG.min_notional_usdt:  # минимальный размер Binance spot ~10 USDT
             logger.info("Слишком малая позиция по %s (%.2f USDT) — пропуск", symbol, qty_usdt)
             return None
@@ -281,9 +313,18 @@ class RiskManager:
             self.starting_balance = float(data.get("starting_balance", self.balance))
             self.start_of_day = date.fromisoformat(data["start_of_day"])
             self.daily_pnl = float(data["daily_pnl"])
-            self.consecutive_losses = int(data["consecutive_losses"])
-            self.cooldown_remaining = int(data["cooldown_remaining"])
-            self.positions = {p["symbol"]: Position(**p) for p in data["positions"]}
+            self.consecutive_losses = int(data.get("consecutive_losses", 0))
+            self.cooldown_remaining = int(data.get("cooldown_remaining", 0))
+            positions = {}
+            for raw in data["positions"]:
+                p = Position(**raw)
+                # ИСПРАВЛЕНИЕ (v2.2): в старом формате highest_price мог отсутствовать
+                # (default 0.0) — первый трейлинг-шаг завышал new_sl от нуля и
+                # занижал стоп. Гарантируем highest_price >= entry_price.
+                if not p.highest_price or p.highest_price < p.entry_price:
+                    p.highest_price = p.entry_price
+                positions[p.symbol] = p
+            self.positions = positions
             self.closed_trades = list(data.get("closed_trades", []))
             logger.info("Состояние риск-менеджера восстановлено: баланс=%.2f, позиций=%d",
                         self.balance, len(self.positions))

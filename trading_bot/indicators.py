@@ -188,12 +188,18 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
 def make_labels(df: pd.DataFrame, horizon: int = 3, threshold: float = 0.004) -> pd.Series:
     """Метка направления: 0 = вниз / флэт-шорт, 1 = нейтрально, 2 = вверх.
 
-    Исправление: метка смотрит в БУДУЩЕЕ на `horizon` баров (returns shifted(-horizon)),
-    при этом обучать можно только строк до len-horizon (см. train.py — урезание хвоста).
+    Метка смотрит в БУДУЩЕЕ на `horizon` баров (returns shifted(-horizon)),
+    при этом обучать можно только строки до len-horizon (см. train.py — урезание хвоста).
+
+    ИСПРАВЛЕНИЕ (v2.2): раньше для строк с неизвестным будущим (first rows и хвост)
+    ставилась метка NEUTRAL (`labels[future_ret.isna()] = 1`) — класс «нейтрально»
+    искусственно раздувался «неизвестностью» вместо реальных наблюдений флэта.
+    Теперь такие строки помечаются как NaN, а train.build_dataset исключает их
+    из обучения полностью.
     """
     future_ret = df["Close"].pct_change(horizon).shift(-horizon)
-    labels = pd.Series(1, index=df.index, dtype=int)
-    labels[future_ret > threshold] = 2
-    labels[future_ret < -threshold] = 0
-    labels[future_ret.isna()] = 1
+    labels = pd.Series(np.nan, index=df.index, dtype=float)
+    labels[future_ret > threshold] = 2.0
+    labels[future_ret < -threshold] = 0.0
+    labels[(future_ret >= -threshold) & (future_ret <= threshold)] = 1.0
     return labels
