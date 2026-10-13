@@ -148,6 +148,7 @@ class TradingModel:
         self.lstm: Optional[SequenceLSTM] = None
         self.feature_names: list[str] = feature_names or []
         self.trained = False
+        self.trained_at: Optional[str] = None   # ISO timestamp — для планового переобучения
         self.quality_f1: float = 0.0     # weighted F1 на последнем hold-out
         self.quality_auc: float = 0.0    # OvR AUC на последнем hold-out
         self.quality_wf_f1: Optional[float] = None  # средний walk-forward F1 (если посчитан)
@@ -217,6 +218,8 @@ class TradingModel:
 
         self.feature_names = list(df.columns)
         self.trained = True
+        from datetime import datetime, timezone
+        self.trained_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         return metrics
 
     @staticmethod
@@ -373,6 +376,7 @@ class TradingModel:
                 "has_lstm": self.lstm is not None, "seed": CONFIG.seed,
                 "quality_f1": self.quality_f1, "quality_auc": self.quality_auc,
                 "quality_wf_f1": self.quality_wf_f1,
+                "trained_at": self.trained_at, "meta_version": 3,
                 "ensemble_weights": list(self.ensemble_weights)}
         self._meta_path(model_dir).write_text(json.dumps(meta, ensure_ascii=False, indent=2),
                                               encoding="utf-8")
@@ -404,6 +408,7 @@ class TradingModel:
                 return False
             self.feature_names = meta.get("feature_names", self.feature_names)
             self.trained = bool(meta.get("trained"))
+            self.trained_at = meta.get("trained_at")
             self.quality_f1 = float(meta.get("quality_f1", 0.0))
             self.quality_auc = float(meta.get("quality_auc", 0.0))
             wf = meta.get("quality_wf_f1")
@@ -418,3 +423,16 @@ class TradingModel:
         except Exception as exc:
             logger.error("Загрузка модели не удалась (%s) — нужно переобучение", exc)
             return False
+
+    def age_hours(self) -> Optional[float]:
+        """Возраст модели в часах (для планового walk-forward переобучения)."""
+        if not self.trained_at:
+            return None
+        try:
+            from datetime import datetime, timezone
+            t = datetime.fromisoformat(self.trained_at)
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - t).total_seconds() / 3600.0
+        except ValueError:
+            return None
