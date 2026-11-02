@@ -1,0 +1,73 @@
+# ============================================================
+# Конфигурация торговой системы (ЭТАП 3.1)
+# Все параметры индикаторов/стратегии/риска — здесь, а не в коде.
+# Переменные окружения (TB_*) имеют приоритет над этим файлом.
+# ============================================================
+universe:
+  symbols: [BTCUSDT, ETHUSDT]
+  interval: "1h"
+  history_bars: 3000
+
+strategy:
+  name: ml_ensemble            # ml_ensemble | rsi_reversion (базовая, для тестов бэктестера)
+  signal_threshold: 0.55       # минимальная уверенность для входа
+  label_horizon: 3             # горизонт метки (в барах)
+  label_threshold: 0.004       # порог доходности для метки UP/DOWN
+  min_edge_over_costs: true    # сигнал должен перекрывать round-trip издержки
+
+indicators:                    # параметры индикаторов (были хардкодом в indicators.py)
+  rsi_period: 14
+  atr_period: 14
+  adx_period: 14
+  macd: { fast: 12, slow: 26, signal: 9 }
+  bollinger: { window: 20, num_std: 2.0 }
+  stochastic: { k_period: 14, d_period: 3 }
+  ema_spans: [5, 10, 20, 50, 200]
+  volatility_window: 20
+
+regime_filter:                 # ЭТАП 3.3: запрет торговли в неблагоприятной фазе рынка
+  enabled: true
+  adx_min: 20.0                # ниже — рынок без тренда (для long-only стратегий шум)
+  atr_ratio_max: 0.08          # выше — экстремальная волатильность (стопы выбивает)
+  atr_ratio_min: 0.0005        # ниже — «мёртвый» рынок: комиссии съедают всё движение
+
+risk:                          # ЭТАП 4: риск-менеджмент
+  risk_per_trade: 0.02         # 2% equity на сделку (макс. потеря по стопу)
+  max_position_pct: 0.5        # потолок размера позиции от equity
+  max_daily_loss_pct: 0.05     # дневной лимит убытка -> остановка до следующего дня
+  max_open_positions: 3
+  atr_stop_mult: 2.0           # SL = entry - 2*ATR
+  take_profit_rr: 1.5          # TP = entry + 1.5 * (расстояние до SL)
+  trailing_stop: true
+  trailing_atr_mult: 1.5
+  max_hold_hours: 48
+  cooldown_bars_after_loss: 2
+  taker_fee: 0.001             # Binance spot taker 0.1%
+  slippage: 0.0005
+  min_notional_usdt: 10.0
+  exchange_sl_orders: true     # ЭТАП 4.2: SL/TP ставятся НА БИРЖЕ (STOP_LOSS_LIMIT/TAKE_PROFIT_MARKET)
+
+execution:                     # ЭТАП 1.2: сеть и устойчивость
+  retry_max_attempts: 5
+  retry_base_delay_sec: 0.5
+  retry_factor: 2.0
+  retry_max_delay_sec: 60.0
+  http_timeout_sec: 20
+  shutdown_grace_sec: 30       # сколько даём на закрытие позиций при graceful stop
+  safe_mode_on_stop: false     # false: закрывать позиции; true: оставлять + биржевые SL/TP
+
+storage:
+  db_path: data/market.duckdb  # ЭТАП 2.2: локальный кэш свечей/сделок
+  max_store_bars: 60000
+
+model:
+  min_f1_to_trade: 0.38
+  walk_forward_splits: 4
+  epochs: 40
+  batch_size: 64
+  retrain_every_loops: 12
+  seed: 42
+
+logging:
+  level: INFO                  # DEBUG | INFO | WARNING
+  events_log: logs/events.jsonl
